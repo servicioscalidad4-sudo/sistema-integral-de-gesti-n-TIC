@@ -11,7 +11,7 @@ const bad = (m) => new HttpError(400, m);
 const forbid = (m) => new HttpError(403, m || 'No tiene permisos para esta acción');
 const notFound = (m) => new HttpError(404, m || 'Registro no encontrado');
 const EMAIL_DOMAIN = (process.env.ALLOWED_EMAIL_DOMAIN || 'jardinesdelrenacer.com').toLowerCase();
-const ASSET_COLS = 'id,id_origen,codigo_inventario,nombre,descripcion,categoria_id,tipo_elemento,marca,modelo,numero_serie,regional_id,sede_id,dependencia_id,ubicacion_especifica,responsable_id,estado_fisico,estado_operativo,estado_registro,created_at,updated_at';
+const ASSET_COLS = 'id,id_origen,codigo_inventario,nombre,descripcion,categoria_id,tipo_elemento,marca,modelo,numero_serie,regional_id,sede_id,dependencia_id,ubicacion_especifica,responsable_id,estado_fisico,estado_operativo,estado_registro,ciclo_id,origen,creado_por,validado_por,fecha_validacion,created_at,updated_at';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const toInt = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
@@ -79,9 +79,35 @@ const assertScope = (c, rid) => { if (!inScope(c, rid)) throw forbid('El recurso
 // Filtro PostgREST para limitar por regional a los coordinadores
 const scopePair = (c, col = 'regional_id') => (c.scope == null ? [] : [[col, `in.(${c.scope.length ? c.scope.join(',') : '-1'})`]]);
 
-// Índice liviano de todos los activos (para KPIs y conteos), cacheado 20 s
-const assetIndex = () => cached('assetIndex', 20000, () =>
-  D.fetchAll('activos_maestros', [['select', 'id,regional_id,sede_id,categoria_id,responsable_id,codigo_inventario,numero_serie,estado_registro'], ['order', 'id.asc']]));
+// Ciclo de inventario activo (campaña de levantamiento desde cero)
+const MIGRACION = 'Falta ejecutar la migración supabase/01_reestructura_inventario.sql en el SQL Editor de Supabase.';
+async function cicloActivo() {
+  return cached('ciclo', 30000, async () => {
+    try {
+      const r = await D.select('ciclos_inventario', { select: '*', estado: 'eq.ACTIVO', order: 'id.desc', limit: 1 });
+      if (!r[0]) throw new HttpError(503, 'No hay un ciclo de inventario activo. ' + MIGRACION);
+      await D.select('activos_maestros', { select: 'ciclo_id', limit: 1 });
+      return r[0];
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 503) throw e;
+      if (/ciclos_inventario|ciclo_id|ciclo_metas|schema cache|does not exist/i.test(String(e.message))) throw new HttpError(503, MIGRACION);
+      throw e;
+    }
+  });
+}
+const PENDIENTE = 'NUEVO - PENDIENTE DE VALIDACIÓN';
+const esPendiente = (a) => /^NUEVO/i.test((a && a.estado_registro) || '');
+
+// Índice liviano de los activos del ciclo actual (KPIs y conteos), cacheado 20 s
+const assetIndex = async () => {
+  const ciclo = await cicloActivo();
+  return cached('assetIndex:' + ciclo.id, 20000, () =>
+    D.fetchAll('activos_maestros', [['select', 'id,regional_id,sede_id,categoria_id,responsable_id,codigo_inventario,numero_serie,estado_registro,ubicacion_especifica'], ['ciclo_id', 'eq.' + ciclo.id], ['order', 'id.asc']]));
+};
+const metasCiclo = async () => {
+  const ciclo = await cicloActivo();
+  return cached('metas:' + ciclo.id, 20000, () => D.fetchAll('ciclo_metas', [['select', 'sede_id,meta'], ['ciclo_id', 'eq.' + ciclo.id]]));
+};
 const colabsAll = () => cached('colabs', 20000, () =>
   D.fetchAll('colaboradores', [['select', 'id,documento,nombre_completo,cargo,regional_id,sede_id,estado_vinculacion,fecha_ingreso,fecha_retiro'], ['order', 'nombre_completo.asc']]));
 
@@ -101,7 +127,8 @@ async function enrichActivos(rows) {
       ubicacion_especifica: a.ubicacion_especifica || '', responsable_id: a.responsable_id,
       responsable_nombre: res ? res.nombre_completo : null, responsable_estado: res ? res.estado_vinculacion : null,
       estado_fisico: a.estado_fisico, estado_operativo: a.estado_operativo, estado_registro: a.estado_registro,
-      es_incompleto: incompleto(a)
+      es_incompleto: incompleto(a),
+      fecha_validacion: a.fecha_validacion || null, created_at: a.created_at || null
     };
   });
 }
@@ -161,8 +188,15 @@ route('GET', '/api/health', async () => {
     supabase_url: !!process.env.SUPABASE_URL, supabase_key: !!(process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY),
     jwt_secret: !!process.env.JWT_SECRET
   };
-  try { const r = await D.rest('GET', 'activos_maestros', { params: { select: 'id', limit: 1 }, count: true }); out.base_de_datos = 'conectada'; out.total_activos = r.count; }
-  catch (e) { out.ok = false; out.base_de_datos = 'error'; out.detalle = e.message; }
+  try {
+    const r = await D.rest('GET', 'activos_maestros', { params: { select: 'id', limit: 1 }, count: true });
+    out.base_de_datos = 'conectada'; out.total_registros_en_tabla = r.count;
+    try {
+      const ciclo = await cicloActivo();
+      const lev = await D.rest('GET', 'activos_maestros', { params: { select: 'id', ciclo_id: 'eq.' + ciclo.id, limit: 1 }, count: true });
+      out.migracion = 'aplicada'; out.ciclo_activo = ciclo.nombre; out.levantados = lev.count;
+    } catch (e) { out.ok = false; out.migracion = 'PENDIENTE'; out.detalle = e.message; }
+  } catch (e) { out.ok = false; out.base_de_datos = 'error'; out.detalle = e.message; }
   return out;
 }, { public: true });
 
@@ -231,8 +265,24 @@ route('GET', '/api/categorias', async () => ({ categorias: (await lookups()).cat
 // ============================================================================
 // DASHBOARD
 // ============================================================================
+// Avance del levantamiento por sede (meta vs. activos levantados)
+async function avanceSedes(c) {
+  const [L, idx, metas] = await Promise.all([lookups(), assetIndex(), metasCiclo()]);
+  const MM = new Map(metas.map((m) => [m.sede_id, m.meta]));
+  return L.sedes.filter((s) => s.activa !== false && inScope(c, s.regional_id)).map((s) => {
+    const a = idx.filter((x) => x.sede_id === s.id), meta = MM.get(s.id) || 0, lev = a.length;
+    return {
+      sede_id: s.id, sede_nombre: s.nombre, ciudad: s.ciudad, regional_id: s.regional_id, regional_nombre: (L.R.get(s.regional_id) || {}).nombre || '-',
+      meta, levantados: lev, validados: a.filter((x) => !esPendiente(x)).length, pendientes: a.filter(esPendiente).length,
+      incompletos: a.filter(incompleto).length, sin_responsable: a.filter((x) => !x.responsable_id).length,
+      avance: meta ? Math.min(100, Math.round((lev / meta) * 100)) : null
+    };
+  });
+}
+
 route('GET', '/api/dashboard', async (c) => {
-  const [L, idx, colabs] = await Promise.all([lookups(), assetIndex(), colabsAll()]);
+  const [L, idx, colabs, ciclo] = await Promise.all([lookups(), assetIndex(), colabsAll(), cicloActivo()]);
+  const av = await avanceSedes(c);
   const act = c.scope == null ? idx : idx.filter((a) => a.regional_id && c.scope.includes(a.regional_id));
   const retirados = new Set(colabs.filter(isRetirado).map((k) => k.id));
   const cnt = async (table, extra) => (await D.rest('GET', table, { params: [['select', 'id'], ['limit', 1], ...extra], count: true })).count || 0;
@@ -247,28 +297,79 @@ route('GET', '/api/dashboard', async (c) => {
   const enEj = jors.filter((j) => !/finaliz|cancel/i.test(j.estado || '') && hoy >= j.fecha_inicio && hoy <= j.fecha_fin).length;
   const prom = auds.length ? auds.reduce((s, a) => s + Number(a.porcentaje_cumplimiento || 0), 0) / auds.length : null;
   const regs = L.regionales.filter((r) => r.activa !== false && inScope(c, r.id));
+  const metaTotal = av.reduce((t, x) => t + x.meta, 0);
   return {
+    ciclo: { id: ciclo.id, nombre: ciclo.nombre, fecha_inicio: ciclo.fecha_inicio },
     activos_kpis: {
-      total_activos: act.length, incompletos: act.filter(incompleto).length,
-      sin_serial: act.filter((a) => blank(a.numero_serie)).length, sin_codigo: act.filter((a) => blank(a.codigo_inventario)).length,
-      sin_regional: act.filter((a) => !a.regional_id).length, nuevos: act.filter((a) => /^NUEVO/i.test(a.estado_registro || '')).length,
-      activos_en_retirados: act.filter((a) => retirados.has(a.responsable_id)).length
+      total_activos: act.length, validados: act.filter((a) => !esPendiente(a)).length, pendientes: act.filter(esPendiente).length,
+      incompletos: act.filter(incompleto).length, sin_serial: act.filter((a) => blank(a.numero_serie)).length,
+      sin_codigo: act.filter((a) => blank(a.codigo_inventario)).length, sin_responsable: act.filter((a) => !a.responsable_id).length,
+      sin_regional: act.filter((a) => !a.regional_id).length, nuevos: act.filter(esPendiente).length,
+      activos_en_retirados: act.filter((a) => retirados.has(a.responsable_id)).length,
+      meta_total: metaTotal, avance_pct: metaTotal ? Math.min(100, Math.round((act.length / metaTotal) * 100)) : null,
+      sedes_total: av.length, sedes_iniciadas: av.filter((x) => x.levantados > 0).length
     },
     calidad_kpis: { total_auditorias: totalAud, promedio_cumplimiento: prom },
     hallazgos_kpis: { abiertos },
     calendario_kpis: { total_jornadas: totalJor, en_ejecucion: enEj },
-    por_regional: regs.map((r) => ({ id: r.id, nombre: r.nombre, cantidad: act.filter((a) => a.regional_id === r.id).length })).sort((a, b) => b.cantidad - a.cantidad),
-    por_categoria: L.categorias.map((k) => ({ id: k.id, nombre: k.nombre, cantidad: act.filter((a) => a.categoria_id === k.id).length })).sort((a, b) => b.cantidad - a.cantidad)
+    por_regional: regs.map((r) => {
+      const sr = av.filter((x) => x.regional_id === r.id), meta = sr.reduce((t, x) => t + x.meta, 0), cantidad = act.filter((a) => a.regional_id === r.id).length;
+      return { id: r.id, nombre: r.nombre, cantidad, meta, avance: meta ? Math.min(100, Math.round((cantidad / meta) * 100)) : null };
+    }).sort((a, b) => b.cantidad - a.cantidad),
+    por_categoria: L.categorias.map((k) => ({ id: k.id, nombre: k.nombre, cantidad: act.filter((a) => a.categoria_id === k.id).length })).sort((a, b) => b.cantidad - a.cantidad),
+    sedes_sin_iniciar: av.filter((x) => x.levantados === 0).sort((a, b) => b.meta - a.meta || a.regional_nombre.localeCompare(b.regional_nombre)).slice(0, 12)
+      .map(({ sede_id, sede_nombre, regional_id, regional_nombre, meta }) => ({ sede_id, sede_nombre, regional_id, regional_nombre, meta }))
   };
 });
+
+route('GET', '/api/avance', async (c) => {
+  const [ciclo, sedes] = await Promise.all([cicloActivo(), avanceSedes(c)]);
+  const tot = sedes.reduce((t, x) => ({ meta: t.meta + x.meta, levantados: t.levantados + x.levantados, validados: t.validados + x.validados, pendientes: t.pendientes + x.pendientes }), { meta: 0, levantados: 0, validados: 0, pendientes: 0 });
+  return { ciclo: { id: ciclo.id, nombre: ciclo.nombre }, sedes, totales: { ...tot, avance: tot.meta ? Math.min(100, Math.round((tot.levantados / tot.meta) * 100)) : null } };
+});
+
+// Meta de activos esperados por sede (la define el coordinador / administrador)
+route('POST', '/api/ciclo/metas', async (c) => {
+  const ciclo = await cicloActivo(), L = await lookups();
+  const lista = Array.isArray(c.body.metas) ? c.body.metas : [c.body];
+  if (!lista.length || lista.length > 200) throw bad('Lista de metas inválida');
+  const rows = lista.map((m) => {
+    const sede = L.S.get(toInt(m.sede_id)), meta = toInt(m.meta);
+    if (!sede) throw bad('Sede inválida');
+    assertScope(c, sede.regional_id);
+    if (meta == null || meta < 0 || meta > 100000) throw bad('La meta debe ser un número entre 0 y 100000');
+    return { ciclo_id: ciclo.id, sede_id: sede.id, meta };
+  });
+  await D.upsert('ciclo_metas', rows, 'ciclo_id,sede_id');
+  dropCache('metas:');
+  return { ok: true, guardadas: rows.length };
+}, { roles: ['ADMINISTRADOR', 'COORDINADOR'] });
+
+// Validación de activos levantados (pasan de "pendiente" a "validado")
+route('POST', '/api/activos/validar', async (c) => {
+  const ciclo = await cicloActivo(), b = c.body;
+  let ids = Array.isArray(b.ids) ? b.ids.filter((x) => UUID.test(String(x))) : [];
+  const base = [['ciclo_id', 'eq.' + ciclo.id], ['estado_registro', 'ilike.NUEVO*'], ...scopePair(c)];
+  const patch = { estado_registro: 'VALIDADO', validado_por: c.user.id, fecha_validacion: nowISO(), updated_at: nowISO() };
+  let total = 0;
+  if (ids.length) {
+    if (ids.length > 500) throw bad('Máximo 500 activos por validación');
+    for (let i = 0; i < ids.length; i += 80) total += ((await D.update('activos_maestros', [...base, ['id', D.inList(ids.slice(i, i + 80))]], patch, true)) || []).length;
+  } else if (toInt(b.sede_id)) {
+    total = ((await D.update('activos_maestros', [...base, ['sede_id', 'eq.' + toInt(b.sede_id)]], patch, true)) || []).length;
+  } else throw bad('Indique los activos o la sede a validar');
+  dropCache('assetIndex');
+  if (total) await hist(c, 'activos_maestros', 'lote', 'VALIDAR', null, { cantidad: total, ids: ids.slice(0, 50), sede_id: toInt(b.sede_id) });
+  return { ok: true, validados: total, message: total ? `${total} activo(s) validado(s)` : 'No había activos pendientes por validar' };
+}, { roles: ['ADMINISTRADOR', 'CALIDAD / AUDITOR', 'COORDINADOR'] });
 
 // ============================================================================
 // INVENTARIO MAESTRO
 // ============================================================================
 const EMPTY = (col) => `${col}.is.null,${col}.eq.`;
 route('GET', '/api/maestro', async (c) => {
-  const q = c.q;
-  const params = [['select', ASSET_COLS], ['order', 'nombre.asc'], ['order', 'id.asc'], ...scopePair(c)];
+  const q = c.q, ciclo = await cicloActivo();
+  const params = [['select', ASSET_COLS], ['order', 'created_at.desc'], ['order', 'id.asc'], ...scopePair(c), ['ciclo_id', 'eq.' + ciclo.id]];
   const clauses = [];
   const txt = safeTxt(q.q);
   if (txt) {
@@ -287,6 +388,9 @@ route('GET', '/api/maestro', async (c) => {
     case 'sin_serial': clauses.push(`or(${EMPTY('numero_serie')})`); break;
     case 'sin_codigo': clauses.push(`or(${EMPTY('codigo_inventario')})`); break;
     case 'sin_regional': params.push(['regional_id', 'is.null']); break;
+    case 'sin_responsable': params.push(['responsable_id', 'is.null']); break;
+    case 'pendientes': params.push(['estado_registro', 'ilike.NUEVO*']); break;
+    case 'validados': params.push(['estado_registro', 'not.ilike.NUEVO*']); break;
     case 'incompletos': clauses.push(`or(${EMPTY('codigo_inventario')},${EMPTY('numero_serie')},regional_id.is.null)`); break;
     case 'completos': clauses.push('codigo_inventario.not.is.null', 'codigo_inventario.neq.', 'numero_serie.not.is.null', 'numero_serie.neq.', 'regional_id.not.is.null'); break;
     default: break;
@@ -317,11 +421,11 @@ route('GET', '/api/maestro/:id', async (c) => {
 });
 
 route('POST', '/api/activos/search-first', async (c) => {
-  const t = safeTxt(c.body.q);
+  const t = safeTxt(c.body.q), ciclo = await cicloActivo();
   if (!t) throw bad('Ingrese un término de búsqueda');
   const cols = ['codigo_inventario', 'numero_serie', 'nombre', 'marca', 'modelo'].map((k) => `${k}.ilike.*${t}*`).join(',');
-  const rows = await D.select('activos_maestros', [['select', ASSET_COLS], ['or', `(${cols})`], ...scopePair(c), ['order', 'nombre.asc'], ['limit', 10]]);
-  return { coincidencias: await enrichActivos(rows) };
+  const actual = await D.select('activos_maestros', [['select', ASSET_COLS], ['or', `(${cols})`], ['ciclo_id', 'eq.' + ciclo.id], ...scopePair(c), ['order', 'nombre.asc'], ['limit', 10]]);
+  return { coincidencias: await enrichActivos(actual) };
 });
 
 // Registra una verificación física (inventarios_fisicos) ligada a la jornada activa, si existe
@@ -348,35 +452,50 @@ async function registrarInventarioFisico(c, a, extra = {}) {
 }
 
 route('POST', '/api/activos/create', async (c) => {
-  const b = c.body;
-  const nombre = str(b.nombre, 200).trim();
-  if (!nombre) throw bad('El nombre del activo es obligatorio');
-  const L = await lookups();
+  const b = c.body, ciclo = await cicloActivo(), L = await lookups();
   const regional = toInt(b.regional_id), sede = toInt(b.sede_id), categoria = toInt(b.categoria_id);
-  if (regional) { if (!L.R.get(regional)) throw bad('Regional inválida'); assertScope(c, regional); }
-  else if (c.scope) throw bad('Debe seleccionar una regional');
-  if (sede && (!L.S.get(sede) || L.S.get(sede).regional_id !== regional)) throw bad('La sede no pertenece a la regional seleccionada');
-  const codigo = str(b.codigo_inventario, 80).trim() || null, serie = str(b.numero_serie, 120).trim() || null;
+  if (!L.R.get(regional)) throw bad('Seleccione la regional');
+  assertScope(c, regional);
+  if (!L.S.get(sede) || L.S.get(sede).regional_id !== regional) throw bad('Seleccione una sede de la regional elegida');
+  const pick = (v, alt, max) => str(blank(v) ? alt : v, max).trim();
+  const nombre = pick(b.nombre, '', 200);
+  if (!nombre) throw bad('El nombre del activo es obligatorio');
+  const codigo = pick(b.codigo_inventario, '', 80) || null, serie = pick(b.numero_serie, '', 120) || null;
   for (const [col, val, label] of [['codigo_inventario', codigo, 'código de inventario'], ['numero_serie', serie, 'número de serie']]) {
     if (!val) continue;
-    const d = await D.select('activos_maestros', { select: 'id', [col]: 'ilike.' + val.replace(/[,()*%_\\"]/g, '_'), limit: 5 });
-    if (d.length) throw new HttpError(409, `Ya existe un activo con ese ${label}. Use la consulta previa para actualizarlo.`);
+    const d = await D.select('activos_maestros', { select: 'id,nombre,sede_id', ciclo_id: 'eq.' + ciclo.id, [col]: 'ilike.' + val.replace(/[,()*%_\\"]/g, '_'), limit: 5 });
+    const ex = d.find((x) => true);
+    if (ex) throw new HttpError(409, `Ese ${label} ya fue levantado en este inventario (${ex.nombre}). Búsquelo para actualizarlo en lugar de duplicarlo.`);
   }
+  let responsable = toInt(b.responsable_id) || null;
+  if (responsable) {
+    const k = (await colabsAll()).find((x) => x.id === responsable);
+    if (!k || !isActivoColab(k)) throw bad('El responsable no existe o no está activo');
+  }
+  const cat = categoria || null;
   const a = {
     id: crypto.randomUUID(), id_origen: null, codigo_inventario: codigo, numero_serie: serie, nombre, descripcion: str(b.observaciones, 1000) || null,
-    categoria_id: categoria, tipo_elemento: (L.C.get(categoria) || {}).nombre || null, marca: str(b.marca, 80), modelo: str(b.modelo, 80),
-    regional_id: regional, sede_id: sede || null, dependencia_id: null, ubicacion_especifica: str(b.ubicacion_especifica, 200),
-    responsable_id: null, estado_fisico: str(b.estado_fisico, 40) || 'BUENO', estado_operativo: 'OPERATIVO',
-    estado_registro: 'NUEVO - PENDIENTE DE VALIDACIÓN', origen_csv: false
+    categoria_id: cat, tipo_elemento: (L.C.get(cat) || {}).nombre || null, marca: pick(b.marca, '', 80), modelo: pick(b.modelo, '', 80),
+    regional_id: regional, sede_id: sede, dependencia_id: null, ubicacion_especifica: str(b.ubicacion_especifica, 200),
+    responsable_id: responsable, estado_fisico: str(b.estado_fisico, 40) || 'BUENO', estado_operativo: str(b.estado_operativo, 40) || 'OPERATIVO',
+    estado_registro: PENDIENTE, origen_csv: false, ciclo_id: ciclo.id, origen: 'LEVANTAMIENTO', creado_por: c.user.id
   };
   Object.assign(a, flagsOf(a));
+  const idxAntes = await assetIndex();
   await D.insert('activos_maestros', a, false);
   dropCache('assetIndex');
-  await safe(c, 'movimiento', () => D.insert('movimientos', { activo_id: a.id, tipo_movimiento: 'REGISTRO', regional_nueva_id: regional, sede_nueva_id: sede || null, ubicacion_nueva: a.ubicacion_especifica, motivo: str(b.observaciones, 500) || 'Registro de activo nuevo', usuario_id: c.user.id }, false));
-  await registrarInventarioFisico(c, a, { coincide: false, observaciones: 'Activo nuevo registrado en campo' });
-  await hist(c, 'activos_maestros', a.id, 'INSERT', null, { nombre, codigo_inventario: codigo, numero_serie: serie });
-  await notify(c, { titulo: 'Nuevo activo pendiente de validación', mensaje: `${nombre} fue registrado por ${c.user.nombre_completo}.`, roles: ['ADMINISTRADOR', 'CALIDAD / AUDITOR'] });
-  return { message: 'Activo registrado como NUEVO - PENDIENTE DE VALIDACIÓN', activo_id: a.id, advertencias: c.advertencias };
+  await safe(c, 'movimiento', () => D.insert('movimientos', { activo_id: a.id, tipo_movimiento: 'REGISTRO', responsable_nuevo_id: responsable, regional_nueva_id: regional, sede_nueva_id: sede, ubicacion_nueva: a.ubicacion_especifica, motivo: str(b.observaciones, 500) || 'Levantamiento de inventario', usuario_id: c.user.id }, false));
+  if (typeof b.foto === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(b.foto) && b.foto.length <= 900000) {
+    await safe(c, 'fotografía', () => D.insert('fotografias_activos', { activo_id: a.id, tipo_foto: 'Frontal', url_o_base64: b.foto, usuario_id: c.user.id }, false));
+  }
+  await registrarInventarioFisico(c, a, { coincide: true, observaciones: 'Levantamiento de inventario' });
+  await hist(c, 'activos_maestros', a.id, 'INSERT', null, { nombre, codigo_inventario: codigo, numero_serie: serie, ciclo_id: ciclo.id });
+  const metas = await metasCiclo();
+  const enSede = idxAntes.filter((x) => x.sede_id === sede).length + 1, meta = (metas.find((m) => m.sede_id === sede) || {}).meta || 0;
+  return {
+    message: `Activo levantado (${enSede}${meta ? ' de ' + meta : ''} en ${L.S.get(sede).nombre}). Pendiente de validación.`,
+    activo_id: a.id, sede_levantados: enSede, sede_meta: meta, advertencias: c.advertencias
+  };
 });
 
 route('POST', '/api/activos/update-physical', async (c) => {
@@ -393,21 +512,33 @@ route('POST', '/api/activos/update-physical', async (c) => {
   const ubic = b.ubicacion_especifica != null ? str(b.ubicacion_especifica, 200) : a.ubicacion_especifica || '';
   const fis = b.estado_fisico ? str(b.estado_fisico, 40) : a.estado_fisico;
   const just = str(b.observaciones, 500) || 'Verificación física';
+  const resp = b.responsable_id === undefined ? a.responsable_id : (toInt(b.responsable_id) || null);
+  if (resp && resp !== a.responsable_id) {
+    const k = (await colabsAll()).find((x) => x.id === resp);
+    if (!k || !isActivoColab(k)) throw bad('El responsable no existe o no está activo');
+  }
+  const oper = b.estado_operativo ? str(b.estado_operativo, 40) : a.estado_operativo;
+  const colabsCache = await colabsAll();
   const nr = (id) => (L.R.get(id) || {}).nombre || '', ns = (id) => (L.S.get(id) || {}).nombre || '';
   const cambios = [];
   if (regional !== a.regional_id) cambios.push(['regional', nr(a.regional_id), nr(regional)]);
   if ((sede || null) !== (a.sede_id || null)) cambios.push(['sede', ns(a.sede_id), ns(sede)]);
   if (ubic !== (a.ubicacion_especifica || '')) cambios.push(['ubicacion_especifica', a.ubicacion_especifica || '', ubic]);
   if (fis !== a.estado_fisico) cambios.push(['estado_fisico', a.estado_fisico || '', fis]);
-  const nuevo = { ...a, regional_id: regional, sede_id: sede || null, ubicacion_especifica: ubic, estado_fisico: fis };
-  await D.update('activos_maestros', { id: 'eq.' + a.id }, { regional_id: nuevo.regional_id, sede_id: nuevo.sede_id, ubicacion_especifica: ubic, estado_fisico: fis, ...flagsOf(nuevo), updated_at: nowISO() });
+  if (oper !== a.estado_operativo) cambios.push(['estado_operativo', a.estado_operativo || '', oper]);
+  if ((resp || null) !== (a.responsable_id || null)) {
+    const kn = (id) => ((colabs) => (colabs.find((x) => x.id === id) || {}).nombre_completo || 'Sin asignar')(colabsCache);
+    cambios.push(['responsable', kn(a.responsable_id), kn(resp)]);
+  }
+  const nuevo = { ...a, regional_id: regional, sede_id: sede || null, ubicacion_especifica: ubic, estado_fisico: fis, estado_operativo: oper, responsable_id: resp };
+  await D.update('activos_maestros', { id: 'eq.' + a.id }, { regional_id: nuevo.regional_id, sede_id: nuevo.sede_id, ubicacion_especifica: ubic, estado_fisico: fis, estado_operativo: oper, responsable_id: resp, ...flagsOf(nuevo), updated_at: nowISO() });
   dropCache('assetIndex');
   if (cambios.length) {
     await safe(c, 'novedades', () => D.insert('novedades', cambios.map(([campo, ant, nvo]) => ({ activo_id: a.id, tipo_novedad: 'ACTUALIZACION_FISICA', campo_modificado: campo, valor_anterior: ant, valor_nuevo: nvo, justificacion: just, usuario_id: c.user.id, estado: 'REGISTRADA' })), false));
   }
-  const traslado = cambios.some(([k]) => k !== 'estado_fisico');
+  const traslado = cambios.some(([k]) => ['regional', 'sede', 'ubicacion_especifica'].includes(k));
   await safe(c, 'movimiento', () => D.insert('movimientos', {
-    activo_id: a.id, tipo_movimiento: traslado ? 'TRASLADO' : 'VERIFICACION FISICA', responsable_anterior_id: a.responsable_id, responsable_nuevo_id: a.responsable_id,
+    activo_id: a.id, tipo_movimiento: traslado ? 'TRASLADO' : 'VERIFICACION FISICA', responsable_anterior_id: a.responsable_id, responsable_nuevo_id: resp,
     regional_anterior_id: a.regional_id, regional_nueva_id: regional, sede_anterior_id: a.sede_id, sede_nueva_id: sede || null,
     ubicacion_anterior: a.ubicacion_especifica || null, ubicacion_nueva: ubic, motivo: just, usuario_id: c.user.id
   }, false));
@@ -446,9 +577,10 @@ route('POST', '/api/colaboradores/reasignar-activos', async (c) => {
     d = (await colabsAll()).find((x) => x.id === destino);
     if (!d || !isActivoColab(d)) throw bad('El colaborador destino no existe o no está activo');
   }
-  const lista = await D.fetchAll('activos_maestros', [['select', 'id,regional_id,sede_id,ubicacion_especifica'], ['responsable_id', 'eq.' + origen], ['order', 'id.asc']]);
+  const ciclo = await cicloActivo();
+  const lista = await D.fetchAll('activos_maestros', [['select', 'id,regional_id,sede_id,ubicacion_especifica'], ['ciclo_id', 'eq.' + ciclo.id], ['responsable_id', 'eq.' + origen], ['order', 'id.asc']]);
   if (!lista.length) return { message: 'El colaborador no tiene activos asignados', reasignados: 0 };
-  await D.update('activos_maestros', { responsable_id: 'eq.' + origen }, { responsable_id: d ? d.id : null, updated_at: nowISO() });
+  await D.update('activos_maestros', { ciclo_id: 'eq.' + ciclo.id, responsable_id: 'eq.' + origen }, { responsable_id: d ? d.id : null, updated_at: nowISO() });
   dropCache('assetIndex');
   const motivo = d ? `Reasignación por retiro de ${k.nombre_completo}` : `Devolución a stock por retiro de ${k.nombre_completo}`;
   const hoy = todayCO();
@@ -516,8 +648,8 @@ function jornadaEstado(j, verificados, meta) {
 async function jornadaViews(list) {
   if (!list.length) return [];
   const ids = list.map((j) => j.id);
-  const [L, idx, ps, inv, us] = await Promise.all([
-    lookups(), assetIndex(),
+  const [L, idx, metas, ps, inv, us] = await Promise.all([
+    lookups(), assetIndex(), metasCiclo(),
     D.byIds('programacion_sedes', ids, 'programacion_id,sede_id', 'programacion_id'),
     D.byIds('inventarios_fisicos', ids, 'programacion_id,activo_id', 'programacion_id'),
     D.byIds('usuarios', list.map((j) => j.coordinador_id), 'id,nombre_completo')
@@ -527,13 +659,15 @@ async function jornadaViews(list) {
     const sedeIds = ps.filter((x) => x.programacion_id === j.id).map((x) => x.sede_id);
     const verif = new Set(inv.filter((x) => x.programacion_id === j.id).map((x) => x.activo_id)).size;
     const total = idx.filter((a) => a.regional_id === j.regional_id && (!sedeIds.length || sedeIds.includes(a.sede_id))).length;
-    const meta = j.meta_verificacion || j.cantidad_estimada || total;
+    const sedesJ = sedeIds.length ? sedeIds : L.sedes.filter((x) => x.regional_id === j.regional_id).map((x) => x.id);
+    const metaSedes = sedesJ.reduce((t, id) => t + ((metas.find((m) => m.sede_id === id) || {}).meta || 0), 0);
+    const meta = j.meta_verificacion || j.cantidad_estimada || metaSedes || total;
     return {
       id: j.id, titulo: j.titulo, tipo_actividad: j.tipo_actividad, regional_id: j.regional_id, regional_nombre: (L.R.get(j.regional_id) || {}).nombre || '-',
       sedes: sedeIds.map((id) => L.S.get(id)).filter(Boolean).map((s) => ({ id: s.id, nombre: s.nombre })),
       fecha_inicio: j.fecha_inicio, fecha_fin: j.fecha_fin, hora_inicio: j.hora_inicio, hora_fin: j.hora_fin,
       coordinador_nombre: (UM.get(j.coordinador_id) || {}).nombre_completo || null, activos_verificados: verif, meta_verificacion: j.meta_verificacion,
-      total_activos_sede: total, porcentaje_avance: meta ? Math.min(100, Math.round((verif / meta) * 100)) : 0, estado: jornadaEstado(j, verif, meta)
+      total_activos_sede: metaSedes || total, porcentaje_avance: meta ? Math.min(100, Math.round((verif / meta) * 100)) : 0, estado: jornadaEstado(j, verif, meta)
     };
   });
 }
@@ -690,7 +824,8 @@ route('POST', '/api/calidad/auditorias', async (c) => {
   if (!b.titulo) throw bad('El título es obligatorio');
   if (!L.R.get(regional) || !L.S.get(sede) || L.S.get(sede).regional_id !== regional) throw bad('Seleccione una regional y una sede válidas');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.fecha_programada || '')) throw bad('Fecha programada inválida');
-  let ids = (await D.fetchAll('activos_maestros', [['select', 'id'], ['sede_id', 'eq.' + sede], ['order', 'id.asc']])).map((a) => a.id);
+  const ciclo = await cicloActivo();
+  let ids = (await D.fetchAll('activos_maestros', [['select', 'id'], ['ciclo_id', 'eq.' + ciclo.id], ['sede_id', 'eq.' + sede], ['order', 'id.asc']])).map((a) => a.id);
   const alcance = b.tipo_alcance === 'MUESTRA_ALEATORIA' ? 'MUESTRA_ALEATORIA' : 'SEDE_COMPLETA';
   if (alcance === 'MUESTRA_ALEATORIA') {
     for (let i = ids.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [ids[i], ids[j]] = [ids[j], ids[i]]; }
@@ -855,13 +990,14 @@ route('GET', '/api/usuarios', async () => {
 // ============================================================================
 // REPORTES (22 tipos, CSV)
 // ============================================================================
-const REPORTES = ['inventario_general_nacional', 'inventario_por_regional', 'inventario_por_sede', 'inventario_por_responsable', 'activos_sin_codigo', 'activos_sin_serial', 'activos_sin_responsable', 'activos_sin_ubicacion', 'activos_incompletos', 'activos_nuevos', 'activos_no_encontrados', 'movimientos_de_activos', 'activos_de_excolaboradores', 'inventarios_conciliados', 'auditorias_por_regional', 'informes_de_calidad', 'hallazgos', 'acciones_correctivas', 'programaciones_de_inventario', 'cumplimiento_de_jornadas', 'historial_de_modificaciones', 'reporte_fotografico'];
+const REPORTES = ['inventario_general_nacional', 'inventario_por_regional', 'inventario_por_sede', 'inventario_por_responsable', 'activos_sin_codigo', 'activos_sin_serial', 'activos_sin_responsable', 'activos_sin_ubicacion', 'activos_incompletos', 'pendientes_de_validar', 'avance_por_sede', 'movimientos_de_activos', 'activos_de_excolaboradores', 'activos_validados', 'auditorias_por_regional', 'informes_de_calidad', 'hallazgos', 'acciones_correctivas', 'programaciones_de_inventario', 'cumplimiento_de_jornadas', 'historial_de_modificaciones', 'reporte_fotografico'];
 
 async function reportData(c, n) {
   const H = ['Código', 'Serial', 'Nombre', 'Categoría', 'Regional', 'Sede', 'Ubicación', 'Responsable', 'Estado físico', 'Estado operativo', 'Estado registro'];
   const row = (v) => [v.codigo_inventario || '', v.numero_serie || '', v.nombre, v.categoria_nombre || '', v.regional_nombre || '', v.sede_nombre || '', v.ubicacion_especifica, v.responsable_nombre || '', v.estado_fisico, v.estado_operativo, v.estado_registro];
   const assets = async (f, sort) => {
-    const rows = await D.fetchAll('activos_maestros', [['select', ASSET_COLS], ...scopePair(c), ['order', 'id.asc']]);
+    const ciclo = await cicloActivo();
+    const rows = await D.fetchAll('activos_maestros', [['select', ASSET_COLS], ['ciclo_id', 'eq.' + ciclo.id], ...scopePair(c), ['order', 'id.asc']]);
     const L = await lookups(), colabs = await colabsAll(), CM = new Map(colabs.map((k) => [k.id, k]));
     const views = rows.map((a) => {
       const res = CM.get(a.responsable_id), cat = L.C.get(a.categoria_id);
@@ -881,12 +1017,14 @@ async function reportData(c, n) {
     case 8: return assets((v) => !v.sede_id || blank(v.ubicacion_especifica));
     case 9: return assets((v) => v.es_incompleto);
     case 10: return assets((v) => /^NUEVO/i.test(v.estado_registro || ''));
-    case 11: return assets((v) => /NO ENCONTRADO/i.test((v.estado_operativo || '') + ' ' + (v.estado_registro || '')));
-    case 13: return assets((v) => isRetirado({ estado_vinculacion: v.responsable_estado }));
-    case 14: {
-      const inv = new Set((await D.fetchAll('inventarios_fisicos', [['select', 'activo_id'], ['order', 'id.asc']])).map((x) => x.activo_id));
-      return assets((v) => inv.has(v.id));
+    case 11: {
+      const av = await avanceSedes(c);
+      return { h: ['Regional', 'Sede', 'Meta', 'Levantados', 'Validados', 'Pendientes de validar', 'Incompletos', 'Sin responsable', 'Avance %'],
+        r: av.sort((a, b) => a.regional_nombre.localeCompare(b.regional_nombre) || a.sede_nombre.localeCompare(b.sede_nombre))
+          .map((x) => [x.regional_nombre, x.sede_nombre, x.meta, x.levantados, x.validados, x.pendientes, x.incompletos, x.sin_responsable, x.avance == null ? 'Sin meta' : x.avance]) };
     }
+    case 13: return assets((v) => isRetirado({ estado_vinculacion: v.responsable_estado }));
+    case 14: return assets((v) => !/^NUEVO/i.test(v.estado_registro || ''));
     case 12: {
       const rows = await D.select('movimientos', [['select', '*'], ['order', 'fecha.desc'], ['limit', 1000]]);
       const AM = await regionalOfActivos(rows.map((m) => m.activo_id));
@@ -976,7 +1114,7 @@ async function readBody(req) {
     try { return JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString() : req.body); } catch (e) { return {}; }
   }
   const chunks = []; let size = 0;
-  for await (const ch of req) { size += ch.length; if (size > 1e6) throw new HttpError(413, 'Solicitud demasiado grande'); chunks.push(ch); }
+  for await (const ch of req) { size += ch.length; if (size > 2e6) throw new HttpError(413, 'Solicitud demasiado grande'); chunks.push(ch); }
   const s = Buffer.concat(chunks).toString();
   try { return s ? JSON.parse(s) : {}; } catch (e) { return {}; }
 }
