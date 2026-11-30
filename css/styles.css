@@ -914,19 +914,204 @@ body {
   }
 }
 
-/* RESPONSIVE */
-@media (max-width: 900px) {
+/* ==============================================================================
+   RESPONSIVE: PC (>1024px) · TABLET (701-1024px) · CELULAR (<=700px)
+   - En tablet y celular el menú es un panel deslizable con fondo oscuro.
+   - Tablas con desplazamiento lateral, formularios a una columna, ventanas
+     emergentes a todo el ancho, controles cómodos para el dedo.
+   ============================================================================== */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { min-height: 100vh; min-height: 100dvh; }
+#app, #main-app { width: 100% !important; }
+.auth-wrapper { width: 100%; min-height: 100vh; min-height: 100dvh; }
+.main-wrapper { width: auto; min-width: 0; flex: 1; }
+.page-container { min-width: 0; max-width: 100%; }
+img, video, canvas { max-width: 100%; }
+.table-responsive { -webkit-overflow-scrolling: touch; }
+.sidebar-overlay { display: none; }
+.btn-toggle-menu { display: none; }
+
+@media (max-width: 1024px) {
   .sidebar {
     transform: translateX(-100%);
+    width: min(84vw, 300px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    visibility: hidden;
+    transition: transform 0.28s ease, visibility 0s linear 0.28s;
   }
   .sidebar.open {
     transform: translateX(0);
+    visibility: visible;
+    box-shadow: var(--shadow-lg);
+    transition: transform 0.28s ease, visibility 0s;
   }
-  .main-wrapper {
-    margin-left: 0;
-    width: 100vw;
-  }
-  .btn-toggle-menu {
+  .sidebar-overlay {
     display: block;
+    position: fixed;
+    top: 0; right: 0; bottom: 0; left: 0;
+    background: rgba(0, 0, 0, 0.5);
+    z-index: 99;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+  .sidebar-overlay.show { opacity: 1; pointer-events: auto; }
+  body.menu-open { overflow: hidden; }
+  .main-wrapper { margin-left: 0; width: 100%; }
+  .btn-toggle-menu {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 42px;
+    height: 42px;
+    font-size: 1.45rem;
+    border-radius: 8px;
+  }
+  .btn-toggle-menu:active { background: var(--primary-light); }
+  .nav-item { padding-top: 13px; padding-bottom: 13px; }
+  .top-header { padding: 0 14px; }
+  .header-left { flex: 1; min-width: 0; gap: 10px; }
+  .header-search { flex: 1; width: auto; max-width: 440px; min-width: 0; }
+  .page-container { padding: 16px; }
+  [style*="grid-template-columns:2fr 1fr"],
+  [style*="grid-template-columns:1fr 1fr"] { grid-template-columns: 1fr !important; }
+}
+
+@media (max-width: 700px) {
+  .top-header { padding: 0 8px; gap: 6px; }
+  .header-right { gap: 4px; flex: none; }
+  .user-info, #regional-scope-pill { display: none; }
+  .page-container { padding: 12px; }
+  .card { padding: 14px; margin-bottom: 16px; }
+  .card-header { flex-wrap: wrap; gap: 8px; }
+  .card-title { font-size: 0.98rem; }
+  [style*="justify-content:space-between"] { flex-wrap: wrap; gap: 8px; }
+
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .kpi-card { padding: 12px; gap: 10px; min-width: 0; }
+  .kpi-icon { width: 36px; height: 36px; font-size: 1.1rem; flex: none; }
+  .kpi-info { min-width: 0; }
+  .kpi-info h4 { font-size: 0.66rem; letter-spacing: 0; }
+  .kpi-value { font-size: 1.25rem; }
+
+  .form-grid { grid-template-columns: 1fr; gap: 12px; }
+  .form-control, .header-search input, select, textarea, input[type="text"],
+  input[type="password"], input[type="email"], input[type="date"], input[type="number"] {
+    font-size: 16px; /* evita el zoom automático de iOS/Android al tocar un campo */
+    min-height: 42px;
+  }
+  .btn { min-height: 40px; }
+  .btn-sm { min-height: 34px; }
+
+  .data-table { font-size: 0.8rem; min-width: 600px; }
+  .data-table th, .data-table td { padding: 9px 10px; }
+
+  .modal-overlay { padding: 0; align-items: flex-end; }
+  .modal-content {
+    max-width: 100% !important;
+    width: 100%;
+    max-height: 92vh;
+    max-height: 92dvh;
+    border-radius: 16px 16px 0 0;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .chat-container { flex-direction: column; height: auto; min-height: calc(100dvh - 150px); }
+  .chat-sidebar { width: 100%; max-height: 28vh; border-right: 0; border-bottom: 1px solid var(--border-color); overflow-y: auto; }
+  .chat-main { min-height: 55vh; }
+  .chat-messages { max-height: 48vh; }
+
+  .auth-wrapper { padding: 12px; align-items: flex-start; }
+  .auth-left { padding: 28px 20px; }
+}
+
+@media (max-width: 420px) {
+  .header-btn[title="Chat"] { display: none; } /* el chat sigue en el menú lateral */
+  .avatar { width: 32px; height: 32px; }
+}
+@media (max-width: 360px) {
+  .kpi-grid { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar, .sidebar-overlay { transition: none !important; }
+}
+
+/* ==============================================================================
+   AJUSTES MÓVIL / TABLET (v20261125)
+   - Rejillas y filas con campos + botón no deben ensanchar la página.
+   - Zonas seguras (notch / barra de gestos) y altura real en celulares.
+   ============================================================================== */
+@media (max-width: 1024px) {
+  /* Las rejillas en línea (2fr 1fr, 1fr 1fr) pasan a una columna, con o sin espacio tras los dos puntos */
+  [style*="2fr 1fr"], [style*="1fr 1fr"] { grid-template-columns: 1fr !important; }
+  /* Un hijo de rejilla/flex no debe forzar el ancho de la página */
+  [style*="display:grid"] > *, [style*="display: grid"] > *,
+  [style*="display:flex"] > *, [style*="display: flex"] > *,
+  .page-container .card, .page-container .card > * { min-width: 0; max-width: 100%; }
+  .table-responsive { max-width: 100%; overflow-x: auto; }
+  .sidebar { height: 100vh; height: 100dvh; }
+  .top-header {
+    padding-left: max(14px, env(safe-area-inset-left, 0px));
+    padding-right: max(14px, env(safe-area-inset-right, 0px));
+  }
+  .page-container {
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 700px) {
+  /* Campo + botón en la misma fila: se parten en dos líneas si no caben */
+  [style*="display:flex;gap:10px"] { flex-wrap: wrap; }
+  [style*="display:flex;gap:10px"] > input,
+  [style*="display:flex;gap:10px"] > select { flex: 1 1 100%; min-width: 0; }
+  [style*="display:flex;gap:10px"] > .btn { flex: 1 1 auto; }
+  .card-header .btn, .card-header select { max-width: 100%; }
+  .btn { white-space: normal; text-align: center; }
+  .page-container h1, .page-container h2 { overflow-wrap: anywhere; }
+  #app-toast { left: 12px !important; right: 12px !important; bottom: calc(16px + env(safe-area-inset-bottom, 0px)) !important; text-align: center; }
+  .modal-content { -webkit-overflow-scrolling: touch; overflow-y: auto; }
+}
+
+/* Teléfonos en horizontal: menos alto de cabecera para dejar espacio al contenido */
+@media (max-height: 480px) and (orientation: landscape) {
+  .page-container { padding-top: 10px; }
+  .modal-content { max-height: 96dvh; border-radius: 12px; }
+  .modal-overlay { align-items: center; }
+}
+
+/* Tablet (701–1024): paneles más cómodos, KPI en dos columnas */
+@media (min-width: 701px) and (max-width: 1024px) {
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+  .form-grid { grid-template-columns: repeat(2, 1fr); }
+  .data-table { min-width: 640px; }
+}
+
+/* Evita el zoom por doble toque en botones y mejora la respuesta táctil */
+button, .btn, .nav-item, .header-btn, .btn-toggle-menu { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+
+/* Chat: la barra de escritura nunca debe salirse de la pantalla */
+.chat-main { min-width: 0; }
+.chat-input-bar { display: flex; align-items: center; gap: 8px; }
+.chat-input-bar .form-control { flex: 1 1 0; min-width: 0; width: auto; }
+.chat-input-bar .btn { flex: none; }
+@media (max-width: 700px) {
+  .chat-input-bar { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* Celular: etiquetas arriba y campos a todo el ancho; aviso para desplazar tablas */
+@media (max-width: 700px) {
+  .page-container label { display: block; margin-bottom: 4px; }
+  .page-container select.form-control,
+  .page-container input.form-control,
+  .page-container textarea.form-control { display: block; width: 100%; box-sizing: border-box; }
+  .table-responsive::before {
+    content: "Desliza hacia los lados para ver todas las columnas →";
+    display: block; padding: 6px 12px; font-size: 0.7rem; color: var(--text-muted, #667085);
+    background: rgba(0, 0, 0, 0.03); position: sticky; left: 0;
   }
 }
