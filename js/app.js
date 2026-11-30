@@ -22,6 +22,7 @@ const STATE = {
     estado_registro: '',
     integridad: 'todos'
   },
+  lev: { regional_id: '', sede_id: '' },
   activeChatConvId: null,
   chatPollingInterval: null
 };
@@ -273,15 +274,29 @@ async function loadInitialCatalogs() {
   STATE.categorias = catRes.categorias || [];
 }
 
-function toggleSidebar() {
-  document.getElementById('sidebar').classList.toggle('open');
+function setSidebar(open) {
+  const sb = document.getElementById('sidebar');
+  const ov = document.getElementById('sidebar-overlay');
+  if (!sb) return;
+  sb.classList.toggle('open', open);
+  if (ov) ov.classList.toggle('show', open);
+  document.body.classList.toggle('menu-open', open);
 }
+function toggleSidebar() {
+  setSidebar(!document.getElementById('sidebar').classList.contains('open'));
+}
+function closeSidebar() { setSidebar(false); }
+// Cierra el menú con Escape y al pasar a pantalla grande
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSidebar(); });
+window.addEventListener('resize', () => { if (window.innerWidth > 1024) closeSidebar(); });
 
 // ==============================================================================
 // ROUTER & NAVIGATION
 // ==============================================================================
 function navigate(viewName, params = {}) {
   STATE.activeView = viewName;
+  closeSidebar(); // en celular/tablet el menú se cierra al elegir un módulo
+  window.scrollTo(0, 0);
   document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
 
   // Highlight active nav item
@@ -327,136 +342,216 @@ function handleGlobalSearch(e) {
 }
 
 // ==============================================================================
+// UTILIDADES DEL LEVANTAMIENTO (INVENTARIO DESDE CERO)
+// ==============================================================================
+STATE.lev = STATE.lev || { regional_id: '', sede_id: '' };
+const ESTADOS_OPERATIVOS = ['OPERATIVO', 'EN MANTENIMIENTO', 'FUERA DE SERVICIO', 'EN BODEGA', 'DISPONIBLE'];
+const ESTADOS_FISICOS = ['BUENO', 'REGULAR', 'MALO', 'DAÑADO', 'PENDIENTE DE REVISIÓN'];
+
+const esAdminOCoord = () => STATE.user && ['ADMINISTRADOR', 'COORDINADOR'].includes(STATE.user.rol_nombre);
+const puedeValidar = () => STATE.user && ['ADMINISTRADOR', 'COORDINADOR', 'CALIDAD / AUDITOR'].includes(STATE.user.rol_nombre);
+const esPendienteReg = (a) => /^NUEVO/i.test((a && a.estado_registro) || '');
+
+// Regionales que el usuario puede ver (el coordinador solo las suyas)
+function regionalesPermitidas() {
+  const mias = (STATE.user && STATE.user.regionales) || [];
+  return STATE.user && STATE.user.rol_nombre === 'COORDINADOR' ? STATE.regionales.filter(r => mias.includes(r.id)) : STATE.regionales;
+}
+function regionalPorDefecto() {
+  const r = regionalesPermitidas();
+  return r.length === 1 ? String(r[0].id) : '';
+}
+function setLev(regId, sedeId) { STATE.lev = { regional_id: String(regId || ''), sede_id: String(sedeId || '') }; }
+function startLevantamiento(regId, sedeId) { setLev(regId, sedeId); navigate('registro'); }
+
+async function getColabs(force) {
+  if (!force && STATE._colabs && Date.now() - STATE._colabsAt < 60000) return STATE._colabs;
+  const r = await api('/api/colaboradores');
+  STATE._colabs = r.colaboradores || [];
+  STATE._colabsAt = Date.now();
+  return STATE._colabs;
+}
+const colabEsActivo = (k) => /^activ/i.test(k.estado_vinculacion || '');
+
+function barraAvance(pct, color) {
+  const v = Math.max(0, Math.min(100, pct || 0));
+  return `<div style="background:#e5e7eb;height:8px;border-radius:4px;overflow:hidden;"><div style="background:${color || 'var(--primary)'};height:100%;width:${v}%;"></div></div>`;
+}
+function badgeRegistro(a) {
+  return esPendienteReg(a) ? '<span class="badge warning">⏳ Pendiente de validar</span>' : '<span class="badge success">✓ Validado</span>';
+}
+
+// Reduce la foto del celular (~4 MB) a ~100-200 KB antes de enviarla
+function comprimirImagen(file, maxDim = 900, calidad = 0.72) {
+  return new Promise((resolve, reject) => {
+    const rd = new FileReader();
+    rd.onerror = () => reject(new Error('No se pudo leer la fotografía'));
+    rd.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('La fotografía no es una imagen válida'));
+      img.onload = () => {
+        const esc = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * esc); c.height = Math.round(img.height * esc);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL('image/jpeg', calidad));
+      };
+      img.src = rd.result;
+    };
+    rd.readAsDataURL(file);
+  });
+}
+
+async function validarActivos(ids, sedeId) {
+  const n = ids ? ids.length : null;
+  if (!confirm(n ? `¿Validar ${n} activo(s) como correctamente levantados?` : '¿Validar todos los activos pendientes de esta sede?')) return;
+  const r = await api('/api/activos/validar', { method: 'POST', body: ids ? { ids } : { sede_id: sedeId } });
+  showToast(r.message, 'success');
+  closeModal('modal-ficha');
+  navigate(STATE.activeView);
+}
+async function editarActivo(id) {
+  closeModal('modal-ficha');
+  await navigate('registro');
+  await new Promise(r => setTimeout(r, 250));
+  showUpdateExistingForm(id);
+}
+// ==============================================================================
 // 1. DASHBOARD GENERAL NACIONAL (SECCIÓN 16)
 // ==============================================================================
 async function renderDashboard() {
-  const res = await api('/api/dashboard');
-  const d = res;
+  const d = await api('/api/dashboard');
   const k = d.activos_kpis;
+  const vacio = (k.total_activos || 0) === 0;
+  const meta = k.meta_total || 0;
+
+  const kpi = (icono, titulo, valor, sub, extra) => `
+    <div class="kpi-card ${extra && extra.cls ? extra.cls : ''}">
+      <div class="kpi-icon" ${extra && extra.iconStyle ? `style="${extra.iconStyle}"` : ''}>${icono}</div>
+      <div class="kpi-info">
+        <h4>${titulo}</h4>
+        <div class="kpi-value">${valor}</div>
+        <div class="kpi-sub">${sub}</div>
+      </div>
+    </div>`;
 
   const html = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;">
       <div>
-        <h1 style="font-size:1.4rem;font-weight:800;color:var(--secondary);">Panel Ejecutivo de Control de Activos</h1>
-        <p style="font-size:0.82rem;color:var(--text-muted);">Monitoreo integral de las 19 regionales - Jardines del Renacer</p>
+        <h1 style="font-size:1.4rem;font-weight:800;color:var(--secondary);">Panel del Inventario General</h1>
+        <p style="font-size:0.82rem;color:var(--text-muted);">${d.ciclo ? d.ciclo.nombre : 'Inventario'} · levantamiento físico desde cero en las 19 regionales</p>
       </div>
       <div style="display:flex;gap:10px;">
         <button class="btn btn-outline btn-sm" onclick="renderDashboard()">🔄 Actualizar</button>
-        <button class="btn btn-primary btn-sm" onclick="navigate('registro')">➕ Registrar Activo</button>
+        <button class="btn btn-primary btn-sm" onclick="startLevantamiento(regionalPorDefecto(), '')">➕ Levantar activo</button>
       </div>
     </div>
 
-    <!-- KPIS GENERALES -->
+    ${vacio ? `
+    <div class="card" style="border-left:4px solid var(--accent);margin-bottom:20px;">
+      <div class="card-title" style="margin-bottom:6px;">🚀 El inventario comienza desde cero</div>
+      <p style="font-size:0.85rem;color:var(--text-muted);margin-bottom:12px;">
+        Aún no hay activos levantados. Siga estos pasos: <b>1)</b> defina la meta de activos esperados por sede,
+        <b>2)</b> recorra cada sede y registre lo que encuentre, <b>3)</b> valide los registros.
+      </p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        ${esAdminOCoord() ? `<button class="btn btn-outline btn-sm" onclick="navigate('regionales')">🎯 Definir metas por sede</button>` : ''}
+        <button class="btn btn-primary btn-sm" onclick="navigate('fisico')">📍 Empezar el levantamiento</button>
+      </div>
+    </div>` : ''}
+
     <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-icon">📦</div>
-        <div class="kpi-info">
-          <h4>Total Activos</h4>
-          <div class="kpi-value">${(k.total_activos || 0).toLocaleString()}</div>
-          <div class="kpi-sub">En base oficial maestra</div>
-        </div>
-      </div>
-      <div class="kpi-card warning">
-        <div class="kpi-icon" style="background:#fef3c7;color:#92400e;">⚠️</div>
-        <div class="kpi-info">
-          <h4>Incompletos / Sin Datos</h4>
-          <div class="kpi-value">${k.incompletos || 0}</div>
-          <div class="kpi-sub">${k.sin_serial || 0} sin serial | ${k.sin_codigo || 0} sin cód</div>
-        </div>
-      </div>
-      <div class="kpi-card ${k.activos_en_retirados > 0 ? 'danger' : ''}">
-        <div class="kpi-icon" style="background:#fee2e2;color:#991b1b;">🚨</div>
-        <div class="kpi-info">
-          <h4>En Colab. Retirados</h4>
-          <div class="kpi-value">${k.activos_en_retirados || 0}</div>
-          <div class="kpi-sub"><a href="javascript:navigate('colaboradores')" style="color:#dc2626;text-decoration:underline;">Ver pendientes</a></div>
-        </div>
-      </div>
-      <div class="kpi-card accent">
-        <div class="kpi-icon" style="background:#fef3c7;color:#c5a059;">✅</div>
-        <div class="kpi-info">
-          <h4>Cumplimiento Calidad</h4>
-          <div class="kpi-value">${d.calidad_kpis.promedio_cumplimiento ? d.calidad_kpis.promedio_cumplimiento.toFixed(1) : '100'}%</div>
-          <div class="kpi-sub">${d.hallazgos_kpis.abiertos || 0} hallazgos abiertos</div>
-        </div>
-      </div>
+      ${kpi('📦', 'Activos levantados', (k.total_activos || 0).toLocaleString(),
+        meta ? `Meta ${meta.toLocaleString()} · <b>${k.avance_pct}%</b>` : 'Sin meta definida')}
+      ${kpi('⏳', 'Pendientes de validar', (k.pendientes || 0).toLocaleString(), `${(k.validados || 0).toLocaleString()} ya validados`,
+        { cls: k.pendientes > 0 ? 'warning' : '', iconStyle: 'background:#fef3c7;color:#92400e;' })}
+      ${kpi('⚠️', 'Incompletos', (k.incompletos || 0).toLocaleString(), `${k.sin_serial || 0} sin serial | ${k.sin_codigo || 0} sin código`,
+        { cls: 'warning', iconStyle: 'background:#fef3c7;color:#92400e;' })}
+      ${kpi('👤', 'Sin responsable', (k.sin_responsable || 0).toLocaleString(), 'Activos sin colaborador asignado')}
+      ${kpi('🚨', 'En colab. retirados', k.activos_en_retirados || 0,
+        `<a href="javascript:navigate('colaboradores')" style="color:#dc2626;text-decoration:underline;">Ver pendientes</a>`,
+        { cls: k.activos_en_retirados > 0 ? 'danger' : '', iconStyle: 'background:#fee2e2;color:#991b1b;' })}
+      ${kpi('✅', 'Cumplimiento calidad', `${d.calidad_kpis.promedio_cumplimiento ? d.calidad_kpis.promedio_cumplimiento.toFixed(1) : '—'}${d.calidad_kpis.promedio_cumplimiento ? '%' : ''}`,
+        `${d.hallazgos_kpis.abiertos || 0} hallazgos abiertos`, { cls: 'accent', iconStyle: 'background:#fef3c7;color:#c5a059;' })}
     </div>
 
-    <!-- DISTRIBUCIÓN POR REGIONAL & CATEGORÍA -->
     <div style="display:grid;grid-template-columns:2fr 1fr;gap:20px;margin-bottom:24px;">
       <div class="card">
         <div class="card-header">
-          <div class="card-title">🏢 Inventario por Regional (19 Regionales)</div>
-          <button class="btn btn-outline btn-sm" onclick="navigate('regionales')">Ver Sedes</button>
+          <div class="card-title">🏢 Avance por regional</div>
+          <button class="btn btn-outline btn-sm" onclick="navigate('regionales')">Ver sedes y metas</button>
         </div>
-        <div style="max-height:340px;overflow-y:auto;">
-          <table class="data-table">
-            <thead>
-              <tr><th>Regional</th><th style="text-align:right;">Total Activos</th><th style="width:40%;">Proporción</th></tr>
-            </thead>
+        <div style="max-height:360px;overflow-y:auto;">
+          <table class="data-table" style="min-width:0;width:100%;">
+            <thead><tr><th>Regional</th><th style="text-align:right;">Lev.</th><th style="text-align:right;">Meta</th><th style="width:34%;">Avance</th></tr></thead>
             <tbody>
               ${d.por_regional.map(r => `
                 <tr>
                   <td><b>${r.nombre}</b></td>
                   <td style="text-align:right;font-weight:700;">${r.cantidad}</td>
-                  <td>
-                    <div style="background:#e5e7eb;height:8px;border-radius:4px;overflow:hidden;">
-                      <div style="background:var(--primary);height:100%;width:${k.total_activos ? (r.cantidad / k.total_activos * 100) : 0}%;"></div>
-                    </div>
-                  </td>
-                </tr>
-              `).join('')}
+                  <td style="text-align:right;color:var(--text-muted);">${r.meta || '—'}</td>
+                  <td>${barraAvance(r.meta ? r.avance : (k.total_activos ? r.cantidad / k.total_activos * 100 : 0))}
+                      <span style="font-size:0.68rem;color:var(--text-muted);">${r.meta ? r.avance + '%' : 'sin meta'}</span></td>
+                </tr>`).join('')}
             </tbody>
           </table>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-header">
-          <div class="card-title">🏷️ Por Categoría</div>
-        </div>
+        <div class="card-header"><div class="card-title">🏷️ Por categoría</div></div>
         <div style="display:flex;flex-direction:column;gap:12px;">
           ${d.por_categoria.map(c => `
             <div>
-              <div style="display:flex;justify-content:space-between;font-size:0.8rem;margin-bottom:4px;">
-                <span>${c.nombre}</span>
-                <b>${c.cantidad}</b>
-              </div>
-              <div style="background:#e5e7eb;height:6px;border-radius:3px;overflow:hidden;">
-                <div style="background:var(--accent);height:100%;width:${k.total_activos ? (c.cantidad / k.total_activos * 100) : 0}%;"></div>
-              </div>
-            </div>
-          `).join('')}
+              <div style="display:flex;justify-content:space-between;font-size:0.8rem;margin-bottom:4px;"><span>${c.nombre}</span><b>${c.cantidad}</b></div>
+              ${barraAvance(k.total_activos ? c.cantidad / k.total_activos * 100 : 0, 'var(--accent)')}
+            </div>`).join('')}
         </div>
       </div>
     </div>
 
-    <!-- RESUMEN DE JORNADAS Y CALIDAD -->
+    <div class="card" style="margin-bottom:24px;">
+      <div class="card-header">
+        <div class="card-title">📍 Sedes sin iniciar (${(k.sedes_total || 0) - (k.sedes_iniciadas || 0)} de ${k.sedes_total || 0})</div>
+        <button class="btn btn-outline btn-sm" onclick="navigate('fisico')">Ver todas</button>
+      </div>
+      ${d.sedes_sin_iniciar.length === 0 ? '<p style="font-size:0.85rem;color:var(--text-muted);">Todas las sedes ya tienen activos levantados. 🎉</p>' : `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+        ${d.sedes_sin_iniciar.map(s => `
+          <div style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div style="min-width:0;">
+              <div style="font-weight:600;font-size:0.85rem;">${s.sede_nombre}</div>
+              <div style="font-size:0.72rem;color:var(--text-muted);">${s.regional_nombre}${s.meta ? ' · meta ' + s.meta : ''}</div>
+            </div>
+            <button class="btn btn-primary btn-sm" onclick="startLevantamiento(${s.regional_id}, ${s.sede_id})">Iniciar</button>
+          </div>`).join('')}
+      </div>`}
+    </div>
+
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;">
       <div class="card">
         <div class="card-header">
-          <div class="card-title">📅 Jornadas de Inventario Activas</div>
+          <div class="card-title">📅 Jornadas de inventario</div>
           <button class="btn btn-outline btn-sm" onclick="navigate('calendario')">Ir al Calendario</button>
         </div>
         <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">
-          Total programadas: <b>${d.calendario_kpis.total_jornadas || 0}</b> | En ejecución: <b>${d.calendario_kpis.en_ejecucion || 0}</b>
+          Programadas: <b>${d.calendario_kpis.total_jornadas || 0}</b> | En ejecución: <b>${d.calendario_kpis.en_ejecucion || 0}</b>
         </p>
-        <button class="btn btn-secondary btn-sm" onclick="navigate('calendario')">Ver Programación Nacional</button>
+        <button class="btn btn-secondary btn-sm" onclick="navigate('calendario')">Ver programación</button>
       </div>
-
       <div class="card">
         <div class="card-header">
-          <div class="card-title">🔍 Control de Auditorías de Calidad</div>
+          <div class="card-title">🔍 Auditorías de calidad</div>
           <button class="btn btn-outline btn-sm" onclick="navigate('calidad')">Módulo Calidad</button>
         </div>
         <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">
           ${d.calidad_kpis.total_auditorias || 0} auditorías registradas con lista de verificación de 18 puntos.
         </p>
-        <button class="btn btn-primary btn-sm" onclick="navigate('calidad')">Gestionar Auditorías y Hallazgos</button>
+        <button class="btn btn-primary btn-sm" onclick="navigate('calidad')">Gestionar auditorías y hallazgos</button>
       </div>
     </div>
-  `;
 
+  `;
   document.getElementById('page-content').innerHTML = html;
 }
 
@@ -468,16 +563,17 @@ async function renderMaestro() {
   const queryStr = `page=${q.page}&page_size=${q.page_size}&q=${encodeURIComponent(q.q)}&regional_id=${q.regional_id}&sede_id=${q.sede_id}&categoria_id=${q.categoria_id}&estado_fisico=${q.estado_fisico}&estado_operativo=${q.estado_operativo}&integridad=${q.integridad}`;
 
   const res = await api(`/api/maestro?${queryStr}`);
+  const pendIds = res.items.filter(esPendienteReg).map(a => a.id);
 
   const html = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
       <div>
-        <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Inventario Maestro de Activos</h1>
-        <p style="font-size:0.8rem;color:var(--text-muted);">Base oficial de activos con UUIDs independientes y trazabilidad</p>
+        <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Inventario del Levantamiento</h1>
+        <p style="font-size:0.8rem;color:var(--text-muted);">Activos registrados físicamente en el inventario desde cero.</p>
       </div>
       <div style="display:flex;gap:10px;">
         <a href="javascript:void(0)" class="btn btn-outline btn-sm" onclick="downloadAuthFile('/api/reportes/1','inventario.csv')">📥 Exportar CSV</a>
-        <button class="btn btn-primary btn-sm" onclick="navigate('registro')">➕ Nuevo Registro</button>
+        <button class="btn btn-primary btn-sm" onclick="startLevantamiento(STATE.maestroQuery.regional_id || regionalPorDefecto(), STATE.maestroQuery.sede_id)">➕ Levantar activo</button>
       </div>
     </div>
 
@@ -511,10 +607,15 @@ async function renderMaestro() {
             <option value="sin_serial" ${q.integridad == 'sin_serial' ? 'selected' : ''}>Sin número de serie</option>
             <option value="sin_codigo" ${q.integridad == 'sin_codigo' ? 'selected' : ''}>Sin código inventario</option>
             <option value="sin_regional" ${q.integridad == 'sin_regional' ? 'selected' : ''}>Sin regional asignada</option>
+            <option value="sin_responsable" ${q.integridad == 'sin_responsable' ? 'selected' : ''}>Sin responsable</option>
+            <option value="pendientes" ${q.integridad == 'pendientes' ? 'selected' : ''}>⏳ Pendientes de validar</option>
+            <option value="validados" ${q.integridad == 'validados' ? 'selected' : ''}>✓ Validados</option>
           </select>
         </div>
       </div>
     </div>
+
+    ${puedeValidar() && pendIds.length ? `<div style="margin-bottom:12px;"><button class="btn btn-primary btn-sm" onclick='validarActivos(${JSON.stringify(pendIds)})'>✔ Validar los ${pendIds.length} pendientes de esta página</button></div>` : ''}
 
     <!-- TABLA DE ACTIVOS -->
     <div class="card" style="padding:0;overflow:hidden;">
@@ -528,6 +629,7 @@ async function renderMaestro() {
               <th>Responsable</th>
               <th>Estado Físico / Op</th>
               <th>Integridad</th>
+              <th>Registro</th>
               <th>Acciones</th>
             </tr>
           </thead>
@@ -557,8 +659,10 @@ async function renderMaestro() {
                 <td>
                   ${a.es_incompleto ? '<span class="badge warning" title="Faltan datos de serial, código o regional">⚠️ Incompleto</span>' : '<span class="badge success">✓ Completo</span>'}
                 </td>
+                <td>${badgeRegistro(a)}</td>
                 <td onclick="event.stopPropagation()">
                   <button class="btn btn-outline btn-sm" onclick="openFichaActivo('${a.id}')">Ficha</button>
+                  ${puedeValidar() && esPendienteReg(a) ? `<button class="btn btn-outline btn-sm" onclick="validarActivos(['${a.id}'])" title="Validar">✔</button>` : ''}
                   <button class="btn btn-outline btn-sm" onclick="printQRLabel('${a.id}')" title="Etiqueta QR">🏷️</button>
                 </td>
               </tr>
@@ -608,7 +712,9 @@ async function openFichaActivo(uuid) {
               Código: <b>${a.codigo_inventario || '[Sin Código]'}</b> | Serial: <b>${a.numero_serie || '[Sin Serial]'}</b>
             </div>
           </div>
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" onclick="editarActivo('${a.id}')">✏️ Actualizar</button>
+            ${puedeValidar() && esPendienteReg(a) ? `<button class="btn btn-outline btn-sm" onclick="validarActivos(['${a.id}'])">✔ Validar</button>` : ''}
             <button class="btn btn-outline btn-sm" onclick="shareAssetInChat('${a.id}', '${a.nombre.replace(/'/g, "\\'")}', '${a.codigo_inventario || ''}')">💬 Compartir en Chat</button>
             <button class="btn btn-primary btn-sm" onclick="printQRLabel('${a.id}')">🏷️ Imprimir Etiqueta QR</button>
           </div>
@@ -631,7 +737,7 @@ async function openFichaActivo(uuid) {
               Categoría: <b>${a.categoria_nombre || a.tipo_elemento || '-'}</b><br>
               Estado Físico: <span class="badge ${a.estado_fisico === 'BUENO' ? 'success' : 'warning'}">${a.estado_fisico}</span><br>
               Estado Operativo: <span class="badge info">${a.estado_operativo}</span><br>
-              Estado Registro: <b>${a.estado_registro}</b><br>
+              Estado de registro: ${badgeRegistro(a)}<br>
             </div>
           </div>
         </div>
@@ -691,278 +797,305 @@ function closeModal(id) {
 }
 
 // ==============================================================================
-// 4. REGISTRO Y ACTUALIZACIÓN CON CONSULTA PREVIA (SECCIÓN 6)
 // ==============================================================================
-function renderRegistro() {
+// 4. LEVANTAMIENTO: REGISTRAR / ACTUALIZAR ACTIVOS (INVENTARIO DESDE CERO)
+// ==============================================================================
+async function renderRegistro() {
+  const lev = STATE.lev || { regional_id: '', sede_id: '' };
+  if (!lev.regional_id) lev.regional_id = regionalPorDefecto();
+  STATE.lev = lev;
+  const regs = regionalesPermitidas();
+
   const html = `
     <div style="max-width:850px;margin:0 auto;">
-      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);margin-bottom:4px;">Registro y Actualización de Activos</h1>
-      <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:20px;">Flujo estricto de consulta previa al inventario maestro para prevenir duplicados.</p>
+      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);margin-bottom:4px;">Levantar activo</h1>
+      <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:16px;">
+        Registre cada activo físico que encuentre. Primero búsquelo para no duplicarlo; si no está, regístrelo como nuevo.
+      </p>
 
-      <!-- PASO 1 A 4: CONSULTA PREVIA -->
-      <div class="card" id="card-consulta-previa">
-        <div class="card-header">
-          <div class="card-title">🔍 Pasos 1 a 4: Consulta Previa Obligatoria</div>
-        </div>
+      <div class="card" id="card-contexto">
+        <div class="card-header"><div class="card-title">📍 1. ¿Dónde está levantando?</div></div>
         <div class="form-grid">
           <div class="form-group">
-            <label>1. Regional</label>
-            <select id="reg-sel-regional" class="form-control" onchange="loadSedesForSelect(this.value, 'reg-sel-sede')" required>
+            <label>Regional</label>
+            <select id="reg-sel-regional" class="form-control" onchange="onLevRegional(this.value)">
               <option value="">Seleccione regional...</option>
-              ${STATE.regionales.map(r => `<option value="${r.id}">${r.nombre}</option>`).join('')}
+              ${regs.map(r => `<option value="${r.id}" ${String(lev.regional_id) === String(r.id) ? 'selected' : ''}>${r.nombre}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
-            <label>2. Sede</label>
-            <select id="reg-sel-sede" class="form-control" required>
-              <option value="">Seleccione regional primero...</option>
+            <label>Sede</label>
+            <select id="reg-sel-sede" class="form-control" onchange="onLevSede(this.value)">
+              <option value="">Seleccione sede...</option>
+              ${STATE.sedes.filter(s => String(s.regional_id) === String(lev.regional_id)).map(s => `<option value="${s.id}" ${String(lev.sede_id) === String(s.id) ? 'selected' : ''}>${s.nombre}${s.ciudad ? ' (' + s.ciudad + ')' : ''}</option>`).join('')}
             </select>
           </div>
         </div>
-        <div class="form-group" style="margin-bottom:16px;">
-          <label>4. Buscar en Inventario Maestro (Serial, Código de Inventario o Nombre)</label>
+        <div id="lev-progreso"></div>
+      </div>
+
+      <div class="card" id="card-consulta-previa" style="margin-top:16px;">
+        <div class="card-header"><div class="card-title">🔍 2. Buscar antes de registrar</div></div>
+        <div class="form-group" style="margin-bottom:12px;">
+          <label>Serial, código de inventario o nombre</label>
           <div style="display:flex;gap:10px;">
-            <input type="text" id="reg-search-query" class="form-control" placeholder="Ej: CLP 0117, BBU2403290058, Dell Optiplex..." required>
-            <button class="btn btn-primary" onclick="executePriorSearch()">Consultar Maestro</button>
+            <input type="text" id="reg-search-query" class="form-control" placeholder="Ej: CLP 0117, BBU2403290058, Dell Optiplex..." onkeydown="if(event.key==='Enter'){event.preventDefault();executePriorSearch();}">
+            <button class="btn btn-primary" onclick="executePriorSearch()">Buscar</button>
           </div>
         </div>
-
         <div id="prior-search-results"></div>
       </div>
 
-      <!-- FORMULARIO DE ACCIÓN (EXISTE O NO EXISTE) -->
       <div id="action-form-container"></div>
     </div>
   `;
-
   document.getElementById('page-content').innerHTML = html;
+  if (lev.sede_id) levRefreshProgreso();
 }
 
 function loadSedesForSelect(regId, selectId) {
   const sel = document.getElementById(selectId);
   sel.innerHTML = '<option value="">Seleccione sede...</option>';
-  const filtered = STATE.sedes.filter(s => s.regional_id == regId);
-  filtered.forEach(s => {
+  STATE.sedes.filter(s => s.regional_id == regId).forEach(s => {
     sel.innerHTML += `<option value="${s.id}">${s.nombre} (${s.ciudad || ''})</option>`;
   });
 }
 
-async function executePriorSearch() {
-  const regId = document.getElementById('reg-sel-regional').value;
-  const sedeId = document.getElementById('reg-sel-sede').value;
-  const q = document.getElementById('reg-search-query').value.trim();
+function onLevRegional(v) {
+  setLev(v, '');
+  loadSedesForSelect(v, 'reg-sel-sede');
+  document.getElementById('lev-progreso').innerHTML = '';
+}
+function onLevSede(v) {
+  STATE.lev.sede_id = String(v || '');
+  levRefreshProgreso();
+}
 
-  if (!q) {
-    showToast('Ingrese un término de búsqueda', 'error');
-    return;
+async function levRefreshProgreso() {
+  const box = document.getElementById('lev-progreso');
+  if (!box) return;
+  if (!STATE.lev.sede_id) { box.innerHTML = ''; return; }
+  try {
+    const av = await api('/api/avance');
+    const s = av.sedes.find(x => String(x.sede_id) === String(STATE.lev.sede_id));
+    if (!s || !document.getElementById('lev-progreso')) return;
+    box.innerHTML = `
+      <div style="background:#f8fafc;border-radius:8px;padding:12px;margin-top:4px;">
+        <div style="display:flex;justify-content:space-between;font-size:0.85rem;margin-bottom:6px;">
+          <span><b>${s.sede_nombre}</b></span>
+          <span><b>${s.levantados}</b>${s.meta ? ' de ' + s.meta : ''} levantados${s.avance != null ? ' · ' + s.avance + '%' : ''}</span>
+        </div>
+        ${barraAvance(s.meta ? s.avance : (s.levantados ? 100 : 0))}
+        <div style="font-size:0.72rem;color:var(--text-muted);margin-top:6px;">
+          ${s.pendientes} pendientes de validar · ${s.incompletos} incompletos · ${s.sin_responsable} sin responsable
+          ${s.meta ? '' : ' · <i>Esta sede aún no tiene meta definida</i>'}
+        </div>
+      </div>`;
+  } catch (e) { /* el aviso ya se mostró */ }
+}
+
+function contextoLevantamiento() {
+  const regional_id = (document.getElementById('reg-sel-regional') || {}).value;
+  const sede_id = (document.getElementById('reg-sel-sede') || {}).value;
+  if (!regional_id || !sede_id) {
+    showToast('Seleccione primero la regional y la sede donde está levantando', 'error');
+    return null;
   }
+  return { regional_id, sede_id };
+}
 
-  const res = await api('/api/activos/search-first', {
-    method: 'POST',
-    body: { regional_id: regId, sede_id: sedeId, q }
-  });
-
-  const resultsDiv = document.getElementById('prior-search-results');
-  const actionDiv = document.getElementById('action-form-container');
-
-  if (res.coincidencias && res.coincidencias.length > 0) {
-    resultsDiv.innerHTML = `
-      <div style="background:#ecfdf5;border:1px solid #6ee7b7;padding:12px;border-radius:6px;margin-top:12px;">
-        <h4 style="color:#065f46;font-size:0.88rem;margin-bottom:6px;">✓ Se encontraron ${res.coincidencias.length} coincidencia(s) en el Inventario Maestro</h4>
-        <p style="font-size:0.78rem;color:#047857;margin-bottom:10px;">Seleccione el activo correspondiente para actualizar su información física y registrar novedades de conciliación sin duplicar el registro.</p>
-        <div style="display:flex;flex-direction:column;gap:6px;">
-          ${res.coincidencias.map(a => `
-            <div style="background:#fff;padding:10px;border-radius:6px;border:1px solid #d1fae5;display:flex;justify-content:space-between;align-items:center;">
-              <div>
-                <b>${a.nombre}</b> | Código: <b>${a.codigo_inventario || 'S-COD'}</b> | Serial: <b>${a.numero_serie || 'S-SER'}</b><br>
-                <span style="font-size:0.75rem;color:var(--text-muted);">${a.regional_nombre || 'Sin regional'} - ${a.sede_nombre || 'Sin sede'}</span>
-              </div>
-              <button class="btn btn-primary btn-sm" onclick="showUpdateExistingForm('${a.id}')">Seleccionar y Actualizar</button>
-            </div>
-          `).join('')}
+async function executePriorSearch() {
+  if (!contextoLevantamiento()) return;
+  const q = document.getElementById('reg-search-query').value.trim();
+  if (q.length < 2) { showToast('Escriba al menos 2 caracteres para buscar', 'error'); return; }
+  const res = await api('/api/activos/search-first', { method: 'POST', body: { q } });
+  const fila = (a, boton) => `
+    <div style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">
+      <div style="min-width:0;font-size:0.82rem;">
+        <div style="font-weight:700;">${a.nombre}</div>
+        <div style="color:var(--text-muted);font-size:0.74rem;">
+          ${a.codigo_inventario || '[sin código]'} · ${a.numero_serie || '[sin serial]'} · ${a.sede_nombre || a.regional_nombre || '-'}
+          ${a.responsable_nombre ? ' · ' + a.responsable_nombre : ''}
         </div>
       </div>
-    `;
-    actionDiv.innerHTML = '';
-  } else {
-    resultsDiv.innerHTML = `
-      <div style="background:#fffbeb;border:1px solid #fde68a;padding:12px;border-radius:6px;margin-top:12px;">
-        <h4 style="color:#92400e;font-size:0.88rem;margin-bottom:4px;">No se encontró el activo en el Inventario Maestro</h4>
-        <p style="font-size:0.78rem;color:#78350f;">Puede proceder a registrarlo como un activo nuevo. Se clasificará como <b>NUEVO - PENDIENTE DE VALIDACIÓN</b>.</p>
-        <button class="btn btn-secondary btn-sm" style="margin-top:8px;" onclick="showCreateNewForm('${q.replace(/'/g, "\\'")}')">Registrar Nuevo Activo</button>
-      </div>
-    `;
-    actionDiv.innerHTML = '';
-  }
+      ${boton}
+    </div>`;
+  const actual = res.coincidencias || [];
+  document.getElementById('prior-search-results').innerHTML = `
+    ${actual.length ? `
+      <div style="margin-bottom:12px;">
+        <div style="font-size:0.8rem;font-weight:700;color:#047857;margin-bottom:6px;">✅ Ya levantados en este inventario (${actual.length}) — actualícelos en vez de duplicar</div>
+        ${actual.map(a => fila(a, `<button class="btn btn-primary btn-sm" onclick="showUpdateExistingForm('${a.id}')">Actualizar</button>`)).join('')}
+      </div>` : ''}
+    ${!actual.length ? '<p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:10px;">No se encontraron coincidencias: puede registrarlo como nuevo.</p>' : ''}
+    <button class="btn btn-primary" style="width:100%;" onclick="showCreateNewForm({q:${JSON.stringify(q).replace(/"/g, '&quot;')}})">➕ No está en la lista: registrar como nuevo</button>
+  `;
+  document.getElementById('action-form-container').innerHTML = '';
+}
+
+function selectEstados(id, lista, actual) {
+  return `<select id="${id}" class="form-control">${lista.map(e => `<option value="${e}" ${actual === e ? 'selected' : ''}>${e}</option>`).join('')}</select>`;
+}
+async function opcionesResponsables(regionalId, seleccionado) {
+  const colabs = (await getColabs()).filter(k => colabEsActivo(k) && (!regionalId || String(k.regional_id) === String(regionalId)));
+  return `<option value="">Sin asignar</option>` +
+    colabs.map(k => `<option value="${k.id}" ${String(seleccionado) === String(k.id) ? 'selected' : ''}>${k.nombre_completo}${k.cargo ? ' — ' + k.cargo : ''}</option>`).join('');
 }
 
 async function showUpdateExistingForm(activoId) {
   const res = await api(`/api/maestro/${activoId}`);
   const a = res.activo;
-
+  const resp = await opcionesResponsables(a.regional_id, a.responsable_id);
   const html = `
     <div class="card" style="margin-top:20px;border-left:4px solid var(--primary);">
-      <div class="card-header">
-        <div class="card-title">📝 Actualización Física y Conciliación</div>
-      </div>
+      <div class="card-header"><div class="card-title">📝 Actualizar / verificar activo levantado</div></div>
       <p style="font-size:0.8rem;color:var(--text-muted);margin-bottom:14px;">
-        Activo: <b>${a.nombre}</b> (${a.codigo_inventario || 'Sin Código'})
+        Activo: <b>${a.nombre}</b> (${a.codigo_inventario || 'Sin código'}) · ${badgeRegistro(a)}
       </p>
-
       <form onsubmit="submitPhysicalUpdate(event, '${a.id}')">
         <div class="form-grid">
           <div class="form-group">
-            <label>Regional Actual / Nueva</label>
-            <select id="upd-reg" class="form-control" onchange="loadSedesForSelect(this.value, 'upd-sede')">
-              ${STATE.regionales.map(r => `<option value="${r.id}" ${a.regional_id == r.id ? 'selected' : ''}>${r.nombre}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label>Sede Actual / Nueva</label>
-            <select id="upd-sede" class="form-control">
-              ${STATE.sedes.filter(s => s.regional_id == a.regional_id).map(s => `<option value="${s.id}" ${a.sede_id == s.id ? 'selected' : ''}>${s.nombre}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label>Ubicación Específica</label>
-            <input type="text" id="upd-ubic" class="form-control" value="${a.ubicacion_especifica || ''}">
-          </div>
-          <div class="form-group">
-            <label>Estado Físico</label>
-            <select id="upd-est-fis" class="form-control">
-              <option value="BUENO" ${a.estado_fisico == 'BUENO' ? 'selected' : ''}>BUENO</option>
-              <option value="REGULAR" ${a.estado_fisico == 'REGULAR' ? 'selected' : ''}>REGULAR</option>
-              <option value="MALO" ${a.estado_fisico == 'MALO' ? 'selected' : ''}>MALO</option>
-              <option value="DAÑADO" ${a.estado_fisico == 'DAÑADO' ? 'selected' : ''}>DAÑADO</option>
-              <option value="PENDIENTE DE REVISIÓN" ${a.estado_fisico == 'PENDIENTE DE REVISIÓN' ? 'selected' : ''}>PENDIENTE DE REVISIÓN</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="form-group" style="margin-bottom:14px;">
-          <label>Observaciones de Verificación / Motivo del Cambio</label>
-          <textarea id="upd-obs" class="form-control" rows="2" placeholder="Describa el motivo de cualquier discrepancia observada..."></textarea>
-        </div>
-
-        <button type="submit" class="btn btn-primary">Guardar Actualización y Conciliación</button>
-      </form>
-    </div>
-  `;
-
-  document.getElementById('action-form-container').innerHTML = html;
-}
-
-async function submitPhysicalUpdate(e, activoId) {
-  e.preventDefault();
-  const body = {
-    activo_id: activoId,
-    regional_id: document.getElementById('upd-reg').value,
-    sede_id: document.getElementById('upd-sede').value,
-    ubicacion_especifica: document.getElementById('upd-ubic').value,
-    estado_fisico: document.getElementById('upd-est-fis').value,
-    observaciones: document.getElementById('upd-obs').value
-  };
-
-  await api('/api/activos/update-physical', { method: 'POST', body });
-  showToast('Actualización registrada exitosamente', 'success');
-  openFichaActivo(activoId);
-}
-
-function showCreateNewForm(initialName) {
-  const regId = document.getElementById('reg-sel-regional').value;
-  const sedeId = document.getElementById('reg-sel-sede').value;
-
-  const html = `
-    <div class="card" style="margin-top:20px;border-left:4px solid var(--accent);">
-      <div class="card-header">
-        <div class="card-title">➕ Registro de Activo No Existente</div>
-      </div>
-      <form onsubmit="submitCreateNew(event)">
-        <div class="form-grid">
-          <div class="form-group">
-            <label>Nombre / Descripción del Activo</label>
-            <input type="text" id="new-nombre" class="form-control" value="${initialName || ''}" required>
-          </div>
-          <div class="form-group">
-            <label>Categoría</label>
-            <select id="new-cat" class="form-control">
-              ${STATE.categorias.map(c => `<option value="${c.id}">${c.nombre}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label>Marca</label>
-            <input type="text" id="new-marca" class="form-control" placeholder="Ej: Lenovo, HP, Epson...">
-          </div>
-          <div class="form-group">
-            <label>Modelo</label>
-            <input type="text" id="new-modelo" class="form-control">
-          </div>
-          <div class="form-group">
-            <label>Número de Serie (si existe)</label>
-            <input type="text" id="new-serial" class="form-control" placeholder="Dejar vacío si no tiene serial">
-          </div>
-          <div class="form-group">
-            <label>Código de Inventario (si existe)</label>
-            <input type="text" id="new-codigo" class="form-control" placeholder="Dejar vacío si no tiene código">
-          </div>
-          <div class="form-group">
             <label>Regional</label>
-            <select id="new-reg" class="form-control" onchange="loadSedesForSelect(this.value, 'new-sede')">
-              ${STATE.regionales.map(r => `<option value="${r.id}" ${r.id == regId ? 'selected' : ''}>${r.nombre}</option>`).join('')}
+            <select id="upd-reg" class="form-control" onchange="loadSedesForSelect(this.value, 'upd-sede')">
+              ${regionalesPermitidas().map(r => `<option value="${r.id}" ${a.regional_id == r.id ? 'selected' : ''}>${r.nombre}</option>`).join('')}
             </select>
           </div>
           <div class="form-group">
             <label>Sede</label>
-            <select id="new-sede" class="form-control">
-              ${STATE.sedes.filter(s => s.regional_id == regId).map(s => `<option value="${s.id}" ${s.id == sedeId ? 'selected' : ''}>${s.nombre}</option>`).join('')}
+            <select id="upd-sede" class="form-control">
+              ${STATE.sedes.filter(s => s.regional_id == a.regional_id).map(s => `<option value="${s.id}" ${a.sede_id == s.id ? 'selected' : ''}>${s.nombre}</option>`).join('')}
             </select>
           </div>
-          <div class="form-group">
-            <label>Ubicación Específica</label>
-            <input type="text" id="new-ubic" class="form-control" placeholder="Ej: Recepción piso 1, Oficina administración...">
-          </div>
-          <div class="form-group">
-            <label>Estado Físico</label>
-            <select id="new-est-fis" class="form-control">
-              <option value="BUENO">BUENO</option>
-              <option value="REGULAR">REGULAR</option>
-              <option value="MALO">MALO</option>
-              <option value="DAÑADO">DAÑADO</option>
-            </select>
-          </div>
+          <div class="form-group"><label>Ubicación específica</label><input type="text" id="upd-ubic" class="form-control" value="${a.ubicacion_especifica || ''}"></div>
+          <div class="form-group"><label>Responsable</label><select id="upd-resp" class="form-control">${resp}</select></div>
+          <div class="form-group"><label>Estado físico</label>${selectEstados('upd-est-fis', ESTADOS_FISICOS, a.estado_fisico)}</div>
+          <div class="form-group"><label>Estado operativo</label>${selectEstados('upd-est-op', ESTADOS_OPERATIVOS, a.estado_operativo)}</div>
         </div>
-        <div class="form-group" style="margin-bottom:16px;">
-          <label>Observaciones de Registro</label>
-          <textarea id="new-obs" class="form-control" rows="2"></textarea>
+        <div class="form-group" style="margin-bottom:14px;">
+          <label>Observaciones / motivo del cambio</label>
+          <textarea id="upd-obs" class="form-control" rows="2" placeholder="Describa lo encontrado o el motivo de cualquier cambio..."></textarea>
         </div>
-
-        <button type="submit" class="btn btn-primary">Registrar en Sistema (NUEVO - PENDIENTE)</button>
+        <button type="submit" class="btn btn-primary">Guardar actualización</button>
       </form>
-    </div>
-  `;
-
+    </div>`;
   document.getElementById('action-form-container').innerHTML = html;
+  document.getElementById('action-form-container').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function submitPhysicalUpdate(e, activoId) {
+  e.preventDefault();
+  const btn = e.target.querySelector('button[type=submit]');
+  btn.disabled = true;
+  try {
+    await api('/api/activos/update-physical', {
+      method: 'POST',
+      body: {
+        activo_id: activoId,
+        regional_id: document.getElementById('upd-reg').value,
+        sede_id: document.getElementById('upd-sede').value,
+        ubicacion_especifica: document.getElementById('upd-ubic').value,
+        responsable_id: document.getElementById('upd-resp').value || null,
+        estado_fisico: document.getElementById('upd-est-fis').value,
+        estado_operativo: document.getElementById('upd-est-op').value,
+        observaciones: document.getElementById('upd-obs').value
+      }
+    });
+    showToast('Actualización registrada exitosamente', 'success');
+    openFichaActivo(activoId);
+  } catch (err) {
+    if (!err.fromApi) throw err;
+  } finally { btn.disabled = false; }
+}
+
+async function showCreateNewForm(opts = {}) {
+  const ctx = contextoLevantamiento();
+  if (!ctx) return;
+  let nombre = '', serie = '', codigo = '';
+  if (opts.q) {
+    // Un texto sin espacios, con números y largo se toma como serial; si no, como nombre
+    if (/^\S{5,}$/.test(opts.q) && /\d/.test(opts.q)) serie = opts.q; else nombre = opts.q;
+  }
+  const resp = await opcionesResponsables(ctx.regional_id, '');
+  const html = `
+    <div class="card" style="margin-top:20px;border-left:4px solid var(--accent);">
+      <div class="card-header"><div class="card-title">➕ 3. Registrar activo nuevo</div></div>
+      <form onsubmit="submitCreateNew(event)" id="form-nuevo-activo">
+        <div class="form-grid">
+          <div class="form-group"><label>Nombre del activo *</label><input type="text" id="new-nombre" class="form-control" value="${nombre}" required maxlength="200"></div>
+          <div class="form-group">
+            <label>Categoría *</label>
+            <select id="new-cat" class="form-control" required>
+              <option value="">Seleccione...</option>
+              ${STATE.categorias.map(c => `<option value="${c.id}">${c.nombre}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group"><label>Número de serie</label><input type="text" id="new-serie" class="form-control" value="${serie}" maxlength="120" autocapitalize="characters"></div>
+          <div class="form-group"><label>Código de inventario / etiqueta</label><input type="text" id="new-codigo" class="form-control" value="${codigo}" maxlength="80" autocapitalize="characters"></div>
+          <div class="form-group"><label>Marca</label><input type="text" id="new-marca" class="form-control" value="" maxlength="80"></div>
+          <div class="form-group"><label>Modelo</label><input type="text" id="new-modelo" class="form-control" value="" maxlength="80"></div>
+          <div class="form-group"><label>Ubicación específica</label><input type="text" id="new-ubic" class="form-control" placeholder="Ej: Recepción, Oficina 2, Bodega" maxlength="200"></div>
+          <div class="form-group"><label>Responsable</label><select id="new-resp" class="form-control">${resp}</select></div>
+          <div class="form-group"><label>Estado físico</label>${selectEstados('new-est-fis', ESTADOS_FISICOS, 'BUENO')}</div>
+          <div class="form-group"><label>Estado operativo</label>${selectEstados('new-est-op', ESTADOS_OPERATIVOS, 'OPERATIVO')}</div>
+        </div>
+        <div class="form-group" style="margin-bottom:12px;">
+          <label>📷 Fotografía (opcional)</label>
+          <input type="file" id="new-foto" class="form-control" accept="image/*" capture="environment">
+        </div>
+        <div class="form-group" style="margin-bottom:14px;">
+          <label>Observaciones</label>
+          <textarea id="new-obs" class="form-control" rows="2" maxlength="500" placeholder="Detalles útiles: accesorios, daños visibles, etc."></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;">Guardar activo levantado</button>
+      </form>
+    </div>`;
+  document.getElementById('action-form-container').innerHTML = html;
+  document.getElementById('action-form-container').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function submitCreateNew(e) {
   e.preventDefault();
-  const body = {
-    nombre: document.getElementById('new-nombre').value,
-    categoria_id: document.getElementById('new-cat').value,
-    marca: document.getElementById('new-marca').value,
-    modelo: document.getElementById('new-modelo').value,
-    numero_serie: document.getElementById('new-serial').value,
-    codigo_inventario: document.getElementById('new-codigo').value,
-    regional_id: document.getElementById('new-reg').value,
-    sede_id: document.getElementById('new-sede').value,
-    ubicacion_especifica: document.getElementById('new-ubic').value,
-    estado_fisico: document.getElementById('new-est-fis').value,
-    observaciones: document.getElementById('new-obs').value
-  };
-
-  const res = await api('/api/activos/create', { method: 'POST', body });
-  showToast(res.message, 'success');
-  openFichaActivo(res.activo_id);
+  const ctx = contextoLevantamiento();
+  if (!ctx) return;
+  const btn = e.target.querySelector('button[type=submit]');
+  btn.disabled = true; btn.textContent = 'Guardando...';
+  try {
+    const body = {
+      regional_id: ctx.regional_id, sede_id: ctx.sede_id,
+      nombre: document.getElementById('new-nombre').value,
+      categoria_id: document.getElementById('new-cat').value,
+      numero_serie: document.getElementById('new-serie').value,
+      codigo_inventario: document.getElementById('new-codigo').value,
+      marca: document.getElementById('new-marca').value,
+      modelo: document.getElementById('new-modelo').value,
+      ubicacion_especifica: document.getElementById('new-ubic').value,
+      responsable_id: document.getElementById('new-resp').value || null,
+      estado_fisico: document.getElementById('new-est-fis').value,
+      estado_operativo: document.getElementById('new-est-op').value,
+      observaciones: document.getElementById('new-obs').value
+    };
+    const foto = document.getElementById('new-foto').files[0];
+    if (foto) body.foto = await comprimirImagen(foto);
+    const r = await api('/api/activos/create', { method: 'POST', body });
+    showToast(r.message, 'success');
+    levRefreshProgreso();
+    document.getElementById('prior-search-results').innerHTML = '';
+    document.getElementById('reg-search-query').value = '';
+    document.getElementById('action-form-container').innerHTML = `
+      <div class="card" style="margin-top:20px;border-left:4px solid #10b981;text-align:center;">
+        <div style="font-size:2rem;">✅</div>
+        <p style="font-weight:700;margin:6px 0;">${r.message}</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+          <button class="btn btn-primary" onclick="document.getElementById('action-form-container').innerHTML='';document.getElementById('reg-search-query').focus();window.scrollTo({top:0,behavior:'smooth'})">➕ Registrar otro activo aquí</button>
+          <button class="btn btn-outline" onclick="printQRLabel('${r.activo_id}')">🏷️ Etiqueta QR</button>
+          <button class="btn btn-outline" onclick="openFichaActivo('${r.activo_id}')">Ver ficha</button>
+        </div>
+      </div>`;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (err) {
+    btn.disabled = false; btn.textContent = 'Guardar activo levantado';
+    if (!err.fromApi) throw err; // los errores de la API ya se mostraron al usuario
+  }
 }
 
 // ==============================================================================
@@ -2039,7 +2172,7 @@ async function renderNovedades() {
 
   const html = `
     <div style="margin-bottom:16px;">
-      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Novedades y Conciliación de Inventario</h1>
+      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Novedades y Cambios Registrados</h1>
       <p style="font-size:0.82rem;color:var(--text-muted);">Diferencias detectadas entre el inventario digital y físico.</p>
     </div>
 
@@ -2109,11 +2242,11 @@ async function renderMantenimiento() {
 
 function renderReportes() {
   const reportes = [
-    "1. Inventario general nacional", "2. Inventario por regional", "3. Inventario por sede",
+    "1. Inventario general (levantamiento actual)", "2. Inventario por regional", "3. Inventario por sede",
     "4. Inventario por responsable", "5. Activos sin código", "6. Activos sin serial",
     "7. Activos sin responsable", "8. Activos sin ubicación", "9. Activos con información incompleta",
-    "10. Activos nuevos", "11. Activos no encontrados", "12. Movimientos de activos",
-    "13. Activos asignados a excolaboradores", "14. Inventarios conciliados", "15. Auditorías por regional",
+    "10. Activos pendientes de validar", "11. Avance por sede (meta vs. levantados)", "12. Movimientos de activos",
+    "13. Activos asignados a excolaboradores", "14. Activos validados", "15. Auditorías por regional",
     "16. Informes de Calidad", "17. Hallazgos", "18. Acciones correctivas",
     "19. Programaciones de inventario", "20. Cumplimiento de jornadas", "21. Historial de modificaciones",
     "22. Reporte fotográfico"
@@ -2170,33 +2303,67 @@ async function renderNotificaciones() {
   }).catch(() => {});
 }
 
-function renderRegionales() {
+async function renderRegionales() {
+  const av = await api('/api/avance');
+  const editable = esAdminOCoord();
+  const porRegional = {};
+  av.sedes.forEach(s => { (porRegional[s.regional_id] = porRegional[s.regional_id] || { nombre: s.regional_nombre, sedes: [] }).sedes.push(s); });
+  const regs = Object.entries(porRegional).sort((a, b) => a[1].nombre.localeCompare(b[1].nombre));
+  const t = av.totales;
+
   const html = `
     <div style="margin-bottom:16px;">
-      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Catálogo Oficial de las 19 Regionales y Sedes</h1>
-      <p style="font-size:0.82rem;color:var(--text-muted);">Estructura territorial corporativa de Jardines del Renacer.</p>
+      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Regionales, Sedes y Metas</h1>
+      <p style="font-size:0.82rem;color:var(--text-muted);">
+        ${editable ? 'Defina cuántos activos espera encontrar en cada sede: la meta mide el avance del levantamiento.' : 'Avance del levantamiento por sede.'}
+        Total: <b>${t.levantados.toLocaleString()}</b> levantados${t.meta ? ` de ${t.meta.toLocaleString()} (${t.avance}%)` : ''}.
+      </p>
     </div>
 
-    <div class="card" style="padding:0;overflow:hidden;">
-      <table class="data-table">
-        <thead>
-          <tr><th>ID</th><th>Regional</th><th>Código</th><th>Sedes Activas</th><th>Total Activos</th></tr>
-        </thead>
-        <tbody>
-          ${STATE.regionales.map(r => `
-            <tr>
-              <td>${r.id}</td>
-              <td><b>${r.nombre}</b></td>
-              <td><code>${r.codigo || ''}</code></td>
-              <td><b>${r.total_sedes || 0}</b> sedes</td>
-              <td><b>${r.total_activos || 0}</b> activos</td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-    </div>
+    ${regs.map(([rid, r]) => {
+      const lev = r.sedes.reduce((x, s) => x + s.levantados, 0), meta = r.sedes.reduce((x, s) => x + s.meta, 0);
+      return `
+      <div class="card" style="padding:0;overflow:hidden;margin-bottom:16px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:#f8fafc;border-bottom:1px solid var(--border-color);gap:10px;flex-wrap:wrap;">
+          <b>${r.nombre}</b>
+          <span style="font-size:0.78rem;color:var(--text-muted);">${lev} levantados${meta ? ' de ' + meta + ' (' + Math.min(100, Math.round(lev / meta * 100)) + '%)' : ''} · ${r.sedes.length} sedes</span>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead><tr><th>Sede</th><th style="width:110px;">Meta</th><th>Levantados</th><th>Por validar</th><th>Incompletos</th><th style="width:22%;">Avance</th><th></th></tr></thead>
+            <tbody>
+              ${r.sedes.map(s => `
+                <tr>
+                  <td><b>${s.sede_nombre}</b><br><span style="font-size:0.72rem;color:var(--text-muted);">${s.ciudad || ''}</span></td>
+                  <td>${editable
+                    ? `<input type="number" min="0" max="100000" inputmode="numeric" class="form-control" style="padding:5px 8px;width:90px;" value="${s.meta || ''}" placeholder="0" onchange="guardarMeta(${s.sede_id}, this)">`
+                    : (s.meta || '—')}</td>
+                  <td><b>${s.levantados}</b></td>
+                  <td>${s.pendientes}</td>
+                  <td>${s.incompletos}</td>
+                  <td>${barraAvance(s.meta ? s.avance : (s.levantados ? 100 : 0))}<span style="font-size:0.68rem;color:var(--text-muted);">${s.avance == null ? 'sin meta' : s.avance + '%'}</span></td>
+                  <td><button class="btn btn-primary btn-sm" onclick="startLevantamiento(${s.regional_id}, ${s.sede_id})">Levantar</button></td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+    }).join('')}
   `;
   document.getElementById('page-content').innerHTML = html;
+}
+
+async function guardarMeta(sedeId, input) {
+  const v = input.value === '' ? 0 : parseInt(input.value, 10);
+  if (!Number.isFinite(v) || v < 0) { showToast('La meta debe ser un número positivo', 'error'); return; }
+  input.disabled = true;
+  try {
+    await api('/api/ciclo/metas', { method: 'POST', body: { sede_id: sedeId, meta: v } });
+    showToast('Meta guardada', 'success');
+    renderRegionales();
+  } catch (err) {
+    if (!err.fromApi) throw err;
+  } finally { input.disabled = false; }
 }
 
 async function renderUsuarios() {
@@ -2328,7 +2495,7 @@ async function renderConfiguracion() {
         <p style="font-size:0.85rem;line-height:1.6;margin-bottom:12px;">
           Fuente de datos inicial: <b>Activos.csv</b> (1.573 registros oficiales importados con UUIDs independientes).<br>
           Esquema de base de datos: Relacional normalizada con llaves foráneas y RLS (Row Level Security).<br>
-          Archivos Supabase listos en: <code>supabase/01_schema.sql</code>, <code>supabase/02_seed_regionales.sql</code>, <code>supabase/03_import_activos.sql</code>.
+          Base de datos en Supabase. Reestructura del inventario: <code>supabase/01_reestructura_inventario.sql</code>.
         </p>
         <button class="btn btn-outline" onclick="showToast('El sistema se encuentra sincronizado con 1.573 registros.', 'success')">Verificar Integridad</button>
       </div>
@@ -2395,9 +2562,64 @@ window.addEventListener('unhandledrejection', (event) => {
   reportClientError(`Promesa rechazada no manejada: ${r && r.message ? r.message : r}`, r && r.stack ? r.stack : '');
 });
 
-function renderFisico() {
-  navigate('maestro');
+// ==============================================================================
+// LEVANTAMIENTO EN CAMPO: AVANCE POR SEDE
+// ==============================================================================
+async function renderFisico() {
+  const lev = STATE.lev || { regional_id: '', sede_id: '' };
+  if (!lev.regional_id) lev.regional_id = regionalPorDefecto();
+  STATE.lev = lev;
+  const av = await api('/api/avance');
+  const t = av.totales;
+  const regs = regionalesPermitidas();
+  const sedes = av.sedes.filter(s => !lev.regional_id || String(s.regional_id) === String(lev.regional_id))
+    .sort((a, b) => a.levantados - b.levantados || a.sede_nombre.localeCompare(b.sede_nombre));
+
+  const html = `
+    <div style="margin-bottom:16px;">
+      <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);">Levantamiento en Campo</h1>
+      <p style="font-size:0.82rem;color:var(--text-muted);">
+        ${av.ciclo.nombre}: <b>${t.levantados.toLocaleString()}</b> activos levantados
+        ${t.meta ? `de ${t.meta.toLocaleString()} esperados (<b>${t.avance}%</b>)` : '· sin meta definida'} · ${t.pendientes} pendientes de validar
+      </p>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="form-group" style="margin:0;">
+        <label>Regional</label>
+        <select class="form-control" onchange="STATE.lev.regional_id=this.value;STATE.lev.sede_id='';renderFisico();">
+          <option value="">Todas las regionales</option>
+          ${regs.map(r => `<option value="${r.id}" ${String(lev.regional_id) === String(r.id) ? 'selected' : ''}>${r.nombre}</option>`).join('')}
+        </select>
+      </div>
+    </div>
+
+    ${sedes.length === 0 ? '<div class="card"><p style="color:var(--text-muted);">No hay sedes para mostrar.</p></div>' : `
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;">
+      ${sedes.map(s => `
+        <div class="card" style="padding:14px;">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;margin-bottom:8px;">
+            <div style="min-width:0;">
+              <div style="font-weight:700;font-size:0.92rem;">${s.sede_nombre}</div>
+              <div style="font-size:0.72rem;color:var(--text-muted);">${s.regional_nombre}${s.ciudad ? ' · ' + s.ciudad : ''}</div>
+            </div>
+            <span class="badge ${s.levantados === 0 ? 'warning' : (s.avance >= 100 ? 'success' : 'info')}">${s.levantados === 0 ? 'Sin iniciar' : (s.avance == null ? 'En curso' : s.avance + '%')}</span>
+          </div>
+          ${barraAvance(s.meta ? s.avance : (s.levantados ? 100 : 0))}
+          <div style="font-size:0.74rem;color:var(--text-muted);margin:8px 0 10px;">
+            <b>${s.levantados}</b>${s.meta ? ' de ' + s.meta : ''} levantados · ${s.pendientes} por validar · ${s.incompletos} incompletos
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" style="flex:1;" onclick="startLevantamiento(${s.regional_id}, ${s.sede_id})">➕ Levantar</button>
+            <button class="btn btn-outline btn-sm" onclick="STATE.maestroQuery.regional_id='${s.regional_id}';STATE.maestroQuery.sede_id='${s.sede_id}';STATE.maestroQuery.page=1;navigate('maestro')">Ver activos</button>
+            ${puedeValidar() && s.pendientes > 0 ? `<button class="btn btn-outline btn-sm" onclick="validarActivos(null, ${s.sede_id})">✔ Validar</button>` : ''}
+          </div>
+        </div>`).join('')}
+    </div>`}
+  `;
+  document.getElementById('page-content').innerHTML = html;
 }
+
 
 function renderMovimientos() {
   api('/api/movimientos').then(res => {
