@@ -54,6 +54,8 @@ const insert = async (table, rows, ret = true) =>
   (await rest('POST', table, { body: rows, prefer: ret ? 'return=representation' : 'return=minimal' })).data;
 const update = async (table, params, body, ret = false) =>
   (await rest('PATCH', table, { params, body, prefer: ret ? 'return=representation' : 'return=minimal' })).data;
+const upsert = async (table, rows, onConflict) =>
+  (await rest('POST', table, { params: { on_conflict: onConflict }, body: rows, prefer: 'resolution=merge-duplicates,return=representation' })).data;
 const remove = async (table, params) => rest('DELETE', table, { params, prefer: 'return=minimal' });
 
 // Trae todas las filas paginando de 1000 en 1000 (límite de PostgREST).
@@ -78,4 +80,4 @@ async function byIds(table, ids, cols = '*', idCol = 'id') {
   return out;
 }
 
-module.exports = { rest, select, insert, update, remove, fetchAll, byIds, inList };
+module.exports = { rest, select, insert, update, upsert, remove, fetchAll, byIds, inList };
