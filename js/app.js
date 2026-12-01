@@ -810,7 +810,7 @@ async function renderRegistro() {
     <div style="max-width:850px;margin:0 auto;">
       <h1 style="font-size:1.3rem;font-weight:800;color:var(--secondary);margin-bottom:4px;">Levantar activo</h1>
       <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:16px;">
-        Registre cada activo físico que encuentre. Primero búsquelo para no duplicarlo; si no está, regístrelo como nuevo.
+        Elija la sede y registre cada activo físico que encuentre. El sistema le avisa si el serial o el código ya fueron levantados.
       </p>
 
       <div class="card" id="card-contexto">
@@ -834,9 +834,11 @@ async function renderRegistro() {
         <div id="lev-progreso"></div>
       </div>
 
-      <div class="card" id="card-consulta-previa" style="margin-top:16px;">
-        <div class="card-header"><div class="card-title">🔍 2. Buscar antes de registrar</div></div>
-        <div class="form-group" style="margin-bottom:12px;">
+      <div id="action-form-container"></div>
+
+      <details class="card" id="card-consulta-previa" style="margin-top:16px;">
+        <summary style="cursor:pointer;font-weight:700;font-size:0.9rem;">🔍 ¿Ya lo levantaron? Buscar un activo para actualizarlo</summary>
+        <div class="form-group" style="margin:12px 0;">
           <label>Serial, código de inventario o nombre</label>
           <div style="display:flex;gap:10px;">
             <input type="text" id="reg-search-query" class="form-control" placeholder="Ej: CLP 0117, BBU2403290058, Dell Optiplex..." onkeydown="if(event.key==='Enter'){event.preventDefault();executePriorSearch();}">
@@ -844,13 +846,12 @@ async function renderRegistro() {
           </div>
         </div>
         <div id="prior-search-results"></div>
-      </div>
-
-      <div id="action-form-container"></div>
+      </details>
     </div>
   `;
   document.getElementById('page-content').innerHTML = html;
   if (lev.sede_id) levRefreshProgreso();
+  showCreateNewForm({ auto: true });
 }
 
 function loadSedesForSelect(regId, selectId) {
@@ -865,10 +866,12 @@ function onLevRegional(v) {
   setLev(v, '');
   loadSedesForSelect(v, 'reg-sel-sede');
   document.getElementById('lev-progreso').innerHTML = '';
+  showCreateNewForm({ auto: true });
 }
 function onLevSede(v) {
   STATE.lev.sede_id = String(v || '');
   levRefreshProgreso();
+  showCreateNewForm({ auto: true });
 }
 
 async function levRefreshProgreso() {
@@ -928,9 +931,8 @@ async function executePriorSearch() {
         ${actual.map(a => fila(a, `<button class="btn btn-primary btn-sm" onclick="showUpdateExistingForm('${a.id}')">Actualizar</button>`)).join('')}
       </div>` : ''}
     ${!actual.length ? '<p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:10px;">No se encontraron coincidencias: puede registrarlo como nuevo.</p>' : ''}
-    <button class="btn btn-primary" style="width:100%;" onclick="showCreateNewForm({q:${JSON.stringify(q).replace(/"/g, '&quot;')}})">➕ No está en la lista: registrar como nuevo</button>
+    <button class="btn btn-primary" style="width:100%;" onclick="showCreateNewForm({q:${JSON.stringify(q).replace(/"/g, '&quot;')}})">➕ Ninguno es: registrar como nuevo con este dato</button>
   `;
-  document.getElementById('action-form-container').innerHTML = '';
 }
 
 function selectEstados(id, lista, actual) {
@@ -975,7 +977,10 @@ async function showUpdateExistingForm(activoId) {
           <label>Observaciones / motivo del cambio</label>
           <textarea id="upd-obs" class="form-control" rows="2" placeholder="Describa lo encontrado o el motivo de cualquier cambio..."></textarea>
         </div>
-        <button type="submit" class="btn btn-primary">Guardar actualización</button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="submit" class="btn btn-primary">Guardar actualización</button>
+          <button type="button" class="btn btn-outline" onclick="showCreateNewForm({ auto: true })">← Volver a registrar un activo nuevo</button>
+        </div>
       </form>
     </div>`;
   document.getElementById('action-form-container').innerHTML = html;
@@ -1008,17 +1013,37 @@ async function submitPhysicalUpdate(e, activoId) {
 }
 
 async function showCreateNewForm(opts = {}) {
-  const ctx = contextoLevantamiento();
-  if (!ctx) return;
+  const box = document.getElementById('action-form-container');
+  if (!box) return;
+  const regSel = (document.getElementById('reg-sel-regional') || {}).value;
+  const sedeSel = (document.getElementById('reg-sel-sede') || {}).value;
+  if (!regSel || !sedeSel) {
+    if (opts.auto) {
+      box.innerHTML = `<div class="card" style="margin-top:16px;text-align:center;color:var(--text-muted);font-size:0.88rem;">
+        👆 Elija la <b>regional</b> y la <b>sede</b> para empezar a registrar activos.</div>`;
+    } else showToast('Seleccione primero la regional y la sede donde está levantando', 'error');
+    return;
+  }
+  const ctx = { regional_id: regSel, sede_id: sedeSel };
+  const keep = opts.saved && STATE._keep ? STATE._keep : {};
   let nombre = '', serie = '', codigo = '';
   if (opts.q) {
     // Un texto sin espacios, con números y largo se toma como serial; si no, como nombre
     if (/^\S{5,}$/.test(opts.q) && /\d/.test(opts.q)) serie = opts.q; else nombre = opts.q;
   }
-  const resp = await opcionesResponsables(ctx.regional_id, '');
+  const resp = await opcionesResponsables(ctx.regional_id, keep.resp || '');
+  const banner = opts.saved ? `
+    <div style="background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:0.82rem;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span>✅ ${opts.saved.message}</span>
+      <span style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-outline btn-sm" onclick="printQRLabel('${opts.saved.activo_id}')">🏷️ QR</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="openFichaActivo('${opts.saved.activo_id}')">Ver ficha</button>
+      </span>
+    </div>` : '';
   const html = `
-    <div class="card" style="margin-top:20px;border-left:4px solid var(--accent);">
-      <div class="card-header"><div class="card-title">➕ 3. Registrar activo nuevo</div></div>
+    <div class="card" style="margin-top:16px;border-left:4px solid var(--accent);">
+      <div class="card-header"><div class="card-title">➕ Registrar activo</div></div>
+      ${banner}
       <form onsubmit="submitCreateNew(event)" id="form-nuevo-activo">
         <div class="form-grid">
           <div class="form-group"><label>Nombre del activo *</label><input type="text" id="new-nombre" class="form-control" value="${nombre}" required maxlength="200"></div>
@@ -1029,11 +1054,11 @@ async function showCreateNewForm(opts = {}) {
               ${STATE.categorias.map(c => `<option value="${c.id}">${c.nombre}</option>`).join('')}
             </select>
           </div>
-          <div class="form-group"><label>Número de serie</label><input type="text" id="new-serie" class="form-control" value="${serie}" maxlength="120" autocapitalize="characters"></div>
-          <div class="form-group"><label>Código de inventario / etiqueta</label><input type="text" id="new-codigo" class="form-control" value="${codigo}" maxlength="80" autocapitalize="characters"></div>
+          <div class="form-group"><label>Número de serie</label><input type="text" id="new-serie" class="form-control" value="${serie}" maxlength="120" autocapitalize="characters" onblur="checkDuplicado('serie')"><div id="dup-serie"></div></div>
+          <div class="form-group"><label>Código de inventario / etiqueta</label><input type="text" id="new-codigo" class="form-control" value="${codigo}" maxlength="80" autocapitalize="characters" onblur="checkDuplicado('codigo')"><div id="dup-codigo"></div></div>
           <div class="form-group"><label>Marca</label><input type="text" id="new-marca" class="form-control" value="" maxlength="80"></div>
           <div class="form-group"><label>Modelo</label><input type="text" id="new-modelo" class="form-control" value="" maxlength="80"></div>
-          <div class="form-group"><label>Ubicación específica</label><input type="text" id="new-ubic" class="form-control" placeholder="Ej: Recepción, Oficina 2, Bodega" maxlength="200"></div>
+          <div class="form-group"><label>Ubicación específica</label><input type="text" id="new-ubic" class="form-control" placeholder="Ej: Recepción, Oficina 2, Bodega" maxlength="200" value="${keep.ubic || ''}"></div>
           <div class="form-group"><label>Responsable</label><select id="new-resp" class="form-control">${resp}</select></div>
           <div class="form-group"><label>Estado físico</label>${selectEstados('new-est-fis', ESTADOS_FISICOS, 'BUENO')}</div>
           <div class="form-group"><label>Estado operativo</label>${selectEstados('new-est-op', ESTADOS_OPERATIVOS, 'OPERATIVO')}</div>
@@ -1049,8 +1074,27 @@ async function showCreateNewForm(opts = {}) {
         <button type="submit" class="btn btn-primary" style="width:100%;">Guardar activo levantado</button>
       </form>
     </div>`;
-  document.getElementById('action-form-container').innerHTML = html;
-  document.getElementById('action-form-container').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  box.innerHTML = html;
+  if (!opts.auto && !opts.saved) box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// Aviso inmediato si el serial o el código ya fueron levantados (evita duplicar sin pedir buscar antes)
+async function checkDuplicado(campo) {
+  const inp = document.getElementById(campo === 'serie' ? 'new-serie' : 'new-codigo');
+  const out = document.getElementById('dup-' + campo);
+  if (!inp || !out) return;
+  const v = inp.value.trim();
+  out.innerHTML = '';
+  if (v.length < 3) return;
+  try {
+    const res = await api('/api/activos/search-first', { method: 'POST', body: { q: v } });
+    const exacto = (res.coincidencias || []).find(a => ((campo === 'serie' ? a.numero_serie : a.codigo_inventario) || '').toLowerCase() === v.toLowerCase());
+    if (exacto) {
+      out.innerHTML = `<div style="margin-top:6px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:8px 10px;font-size:0.76rem;">
+        ⚠️ Ya está levantado: <b>${exacto.nombre}</b>
+        <button type="button" class="btn btn-outline btn-sm" style="margin-top:6px;" onclick="showUpdateExistingForm('${exacto.id}')">Actualizar ese activo</button></div>`;
+    }
+  } catch (e) { /* el aviso de error ya se mostró */ }
 }
 
 async function submitCreateNew(e) {
@@ -1078,20 +1122,13 @@ async function submitCreateNew(e) {
     if (foto) body.foto = await comprimirImagen(foto);
     const r = await api('/api/activos/create', { method: 'POST', body });
     showToast(r.message, 'success');
+    STATE._keep = { ubic: body.ubicacion_especifica, resp: body.responsable_id };
     levRefreshProgreso();
     document.getElementById('prior-search-results').innerHTML = '';
     document.getElementById('reg-search-query').value = '';
-    document.getElementById('action-form-container').innerHTML = `
-      <div class="card" style="margin-top:20px;border-left:4px solid #10b981;text-align:center;">
-        <div style="font-size:2rem;">✅</div>
-        <p style="font-weight:700;margin:6px 0;">${r.message}</p>
-        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
-          <button class="btn btn-primary" onclick="document.getElementById('action-form-container').innerHTML='';document.getElementById('reg-search-query').focus();window.scrollTo({top:0,behavior:'smooth'})">➕ Registrar otro activo aquí</button>
-          <button class="btn btn-outline" onclick="printQRLabel('${r.activo_id}')">🏷️ Etiqueta QR</button>
-          <button class="btn btn-outline" onclick="openFichaActivo('${r.activo_id}')">Ver ficha</button>
-        </div>
-      </div>`;
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    await showCreateNewForm({ saved: r });
+    document.getElementById('action-form-container').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const nf = document.getElementById('new-nombre'); if (nf) nf.focus();
   } catch (err) {
     btn.disabled = false; btn.textContent = 'Guardar activo levantado';
     if (!err.fromApi) throw err; // los errores de la API ya se mostraron al usuario
